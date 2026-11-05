@@ -116,17 +116,6 @@ interface MessageDao {
             "COALESCE(c.effectiveLabel, 0) AS effectiveLabel, c.effectiveSource AS effectiveSource, " +
             "c.modelScore AS modelScore, c.reason AS reason, c.cues AS cues, " +
             "c.userLabel AS userLabel, c.state AS classState, c.modelVersion AS modelVersion " +
-            "FROM messages m LEFT JOIN classifications c ON c.messageId = m.id " +
-            "WHERE m.threadId = :threadId AND m.type = 1 AND m.read = 0 AND COALESCE(c.effectiveLabel, 0) != 2 " +
-            "ORDER BY m.date DESC, m.id DESC LIMIT :limit",
-    )
-    suspend fun unreadNotSpam(threadId: Long, limit: Int): List<ThreadMessageRow>
-
-    @Query(
-        "SELECT m.id, m.threadId, m.address, m.body, m.date, m.type, m.status, m.read, " +
-            "COALESCE(c.effectiveLabel, 0) AS effectiveLabel, c.effectiveSource AS effectiveSource, " +
-            "c.modelScore AS modelScore, c.reason AS reason, c.cues AS cues, " +
-            "c.userLabel AS userLabel, c.state AS classState, c.modelVersion AS modelVersion " +
             "FROM messages m LEFT JOIN classifications c ON c.messageId = m.id ORDER BY m.date DESC, m.id DESC LIMIT :limit",
     )
     suspend fun debugMessages(limit: Int): List<ThreadMessageRow>

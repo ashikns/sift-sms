@@ -102,7 +102,7 @@ class IncomingSmsHandler(
             scheduler.enqueueClassifyPending()
             appScope.launch {
                 val late = runCatching { verdict.await() }.getOrNull()
-                if (late?.effectiveLabel == LabelCode.SPAM) notifier.cancelThread(message.threadId)
+                if (late?.effectiveLabel == LabelCode.SPAM) notifier.cancelMessage(message)
             }
         }
         postArrival(message, applied?.effectiveLabel ?: LabelCode.HAM)
@@ -114,9 +114,9 @@ class IncomingSmsHandler(
         if (visible.isVisible(m.threadId, folder)) {
             repository.markRead(m.threadId, folder)
         } else if (label == LabelCode.SPAM) {
-            if (settings.current().spamNotifications) notifier.notifySpam(m.threadId)
+            if (settings.current().spamNotifications) notifier.notifySpam(m)
         } else {
-            notifier.notifyThread(m.threadId, alert = true)
+            notifier.notifyMessage(m)
         }
         db.classifications().markNotified(m.id)
     }

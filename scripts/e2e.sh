@@ -103,6 +103,38 @@ wait_until 15 folder_is "$(num 2)" 1 && pass "spam landed in Spam" || fail "spam
 wait_until 5 notified "$HAM" && pass "ham notified" || fail "no notification for ham"
 notified "$SPAM" && fail "spam was notified" || pass "spam not notified"
 
+step "One notification per message"
+# A second message from the same sender while the first is unread gets a notification of its own.
+HAM2="Running ten minutes late, save me a seat $RUN"
+send_sms "$(num 1)" "$HAM2"
+both_notified() { notified "$HAM" && notified "$HAM2"; }
+wait_until 15 both_notified && pass "each message from one sender has its own notification" \
+  || fail "first shown: $(notified "$HAM" && echo yes || echo no), second shown: $(notified "$HAM2" && echo yes || echo no)"
+# Swiping one away in the shade marks that message read, in Room and the SMS store; the sender's other one stays.
+body_read() { messages | grep -F "body=$1" | head -1 | field read; }
+store_read() { $A shell content query --uri content://sms --projection read:body --where "address='$1'" 2>/dev/null | tr -d '\r' | grep -F "body=$2" | head -1 | field read; }
+swipe_away() {
+  local xy
+  $A shell cmd statusbar expand-notifications
+  sleep 1
+  ui_dump
+  xy=$(ui_find "$1") || return 1
+  $A shell input swipe 300 "${xy#* }" 1000 "${xy#* }" 200
+}
+is_read() { [[ "$(body_read "$1")" == "1" ]]; }
+swipe_away "$HAM" || fail "the first message's notification isn't in the shade"
+wait_until 10 is_read "$HAM" && pass "swiping a notification away marks its message read" || fail "dismissed message read=$(body_read "$HAM")"
+[[ "$(store_read "$(num 1)" "$HAM")" == "1" ]] && pass "the SMS store has it read too" || fail "SMS store read=$(store_read "$(num 1)" "$HAM")"
+notified "$HAM" && fail "the dismissed notification is still showing" || pass "the dismissed notification is gone"
+[[ "$(body_read "$HAM2")" == "0" ]] && notified "$HAM2" && pass "the sender's other message stays unread and notified" \
+  || fail "other message read=$(body_read "$HAM2"), shown: $(notified "$HAM2" && echo yes || echo no)"
+$A shell cmd statusbar collapse
+# The sender's next message doesn't bring the dismissed one back.
+HAM3="Found parking, walking over now $RUN"
+send_sms "$(num 1)" "$HAM3"
+wait_until 15 notified "$HAM3" && pass "the next message is notified" || fail "no notification for the next message"
+notified "$HAM" && fail "the dismissed message came back" || pass "the dismissed message stays dismissed"
+
 step "One sender, both tabs"
 # One thread with a needed message and a scam: each tab shows only its own message, and opening the thread in one tab
 # marks only that tab's message read.

@@ -13,10 +13,7 @@
 
     <!-- Notifications -->
     <string name="notification_me">You</string>
-    <plurals name="notification_new_messages">
-        <item quantity="one">%d new message</item>
-        <item quantity="other">%d new messages</item>
-    </plurals>
+    <string name="notification_new_message">New message</string>
     <string name="action_not_spam">Not spam</string>
     <string name="notification_spam_title">Filtered as spam</string>
     <string name="notification_spam_text">A message from %1$s was moved to Spam</string>

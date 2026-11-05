@@ -161,7 +161,7 @@ class FeedbackService(
             projector.rebuild(threads)
         } }
         engine.learn(messages.map { example(it, label, now) })
-        if (label == UserLabel.SPAM) threads.forEach(notifier::cancelThread)
+        if (label == UserLabel.SPAM) messages.forEach(notifier::cancelMessage)
         return recheckAfterRetrain(threads)
     }
 

@@ -102,6 +102,11 @@
             </intent-filter>
         </receiver>
 
+        <!-- A message's notification was swiped away: marks the message read. -->
+        <receiver
+            android:name=".notifications.NotificationDismissedReceiver"
+            android:exported="false" />
+
         <!-- WorkManager's foreground service, used by rescans (classifying stored messages on the device). -->
         <service
             android:name="androidx.work.impl.foreground.SystemForegroundService"

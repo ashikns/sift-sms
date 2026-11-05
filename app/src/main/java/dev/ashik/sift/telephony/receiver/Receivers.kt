@@ -14,7 +14,7 @@ import kotlinx.coroutines.withTimeout
 private const val TAG = "SiftReceiver"
 
 /** Runs [block] off the main thread within the broadcast's time budget, always releasing the broadcast. */
-private fun BroadcastReceiver.runAsync(context: Context, timeoutMs: Long, block: suspend (AppGraph) -> Unit) {
+internal fun BroadcastReceiver.runAsync(context: Context, timeoutMs: Long, block: suspend (AppGraph) -> Unit) {
     val graph = (context.applicationContext as SiftApp).graph
     val pending = goAsync()
     graph.appScope.launch {

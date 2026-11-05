@@ -4,9 +4,11 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
 import android.content.pm.ShortcutInfo
+import android.service.notification.StatusBarNotification
 import android.telephony.PhoneNumberUtils
 import androidx.core.app.NotificationCompat
 import androidx.core.app.NotificationManagerCompat
@@ -19,7 +21,9 @@ import androidx.work.WorkManager
 import dev.ashik.sift.R
 import dev.ashik.sift.data.db.AppDatabase
 import dev.ashik.sift.data.db.Folder
+import dev.ashik.sift.data.db.MessageEntity
 import dev.ashik.sift.spam.FolderMoves
+import dev.ashik.sift.telephony.receiver.runAsync
 import dev.ashik.sift.ui.MainActivity
 import kotlinx.coroutines.flow.first
 import java.util.Locale
@@ -91,22 +95,20 @@ class MessageNotifier(
         )
     }
 
-    /** Posts (or updates) the thread's notification with its unread, non-spam messages. */
-    suspend fun notifyThread(threadId: Long, alert: Boolean) {
-        val row = db.conversations().observe(threadId).first() ?: return cancelThread(threadId)
+    /** Posts [message]'s own notification; the sender's earlier ones stay as they are. */
+    suspend fun notifyMessage(message: MessageEntity) {
+        val threadId = message.threadId
+        val row = db.conversations().observe(threadId).first() ?: return
         val conv = row.conversation
-        val unread = db.messages().unreadNotSpam(threadId, 6).reversed()
-        if (unread.isEmpty()) return cancelThread(threadId)
         val name = row.displayName ?: displayAddress(conv.address)
         val sender = Person.Builder().setName(name).setKey(conv.senderKey).build()
         val me = Person.Builder().setName(context.getString(R.string.notification_me)).build()
-        val style = NotificationCompat.MessagingStyle(me)
-        unread.forEach { style.addMessage(it.body, it.date, sender) }
+        val style = NotificationCompat.MessagingStyle(me).addMessage(message.body, message.date, sender)
         val shortcutId = shortcuts.ensure(threadId, conv.senderKey, sender, name)
         val public = NotificationCompat.Builder(context, Channels.MESSAGES)
             .setSmallIcon(R.drawable.ic_stat_message)
             .setContentTitle(context.getString(R.string.app_name))
-            .setContentText(context.resources.getQuantityString(R.plurals.notification_new_messages, unread.size, unread.size))
+            .setContentText(context.getString(R.string.notification_new_message))
             .build()
         val builder = NotificationCompat.Builder(context, Channels.MESSAGES)
             .setSmallIcon(R.drawable.ic_stat_message)
@@ -116,27 +118,28 @@ class MessageNotifier(
             .setCategory(NotificationCompat.CATEGORY_MESSAGE)
             .setContentIntent(openThread(threadId, Folder.INBOX))
             .setAutoCancel(true)
-            .setOnlyAlertOnce(!alert)
-            .setWhen(unread.last().date)
+            .setWhen(message.date)
             .setShowWhen(true)
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
             .setPublicVersion(public)
-        post(TAG_THREAD, threadId, builder)
+            .setDeleteIntent(dismissed(message.id))
+        postForMessage(message, Folder.INBOX, builder)
     }
 
-    /** Silent notice for a message filtered as spam (only when the user opted in). */
-    suspend fun notifySpam(threadId: Long) {
-        val row = db.conversations().observe(threadId).first() ?: return
+    /** Silent notice for one message filtered as spam (only when the user opted in). */
+    suspend fun notifySpam(message: MessageEntity) {
+        val row = db.conversations().observe(message.threadId).first() ?: return
         val name = row.displayName ?: displayAddress(row.conversation.address)
         val builder = NotificationCompat.Builder(context, Channels.SPAM)
             .setSmallIcon(R.drawable.ic_stat_message)
             .setContentTitle(context.getString(R.string.notification_spam_title))
             .setContentText(context.getString(R.string.notification_spam_text, name))
-            .setContentIntent(openThread(threadId, Folder.SPAM))
+            .setContentIntent(openThread(message.threadId, Folder.SPAM))
             .setAutoCancel(true)
             .setSilent(true)
             .setVisibility(NotificationCompat.VISIBILITY_PRIVATE)
-        post(TAG_SPAM, threadId, builder)
+            .setDeleteIntent(dismissed(message.id))
+        postForMessage(message, Folder.SPAM, builder)
     }
 
     fun notifyMmsUnsupported() {
@@ -149,13 +152,39 @@ class MessageNotifier(
         post(TAG_MMS, 0, builder)
     }
 
-    fun cancelThread(threadId: Long) {
-        manager.cancel(TAG_THREAD, threadId.toInt())
-        manager.cancel(TAG_SPAM, threadId.toInt())
+    /** Cancels [message]'s new-message notification (it went to Spam). */
+    fun cancelMessage(message: MessageEntity) = manager.cancel(messageTag(message.threadId, Folder.INBOX), message.id.toInt())
+
+    /** Cancels the notifications about the thread's messages in [folder]: its new-message ones, or its spam notices. */
+    fun cancel(threadId: Long, folder: Int) {
+        val tag = messageTag(threadId, folder)
+        active().filter { it.tag == tag }.forEach { manager.cancel(it.tag, it.id) }
     }
 
-    /** Cancels the notification about the thread's messages in [folder]: its messages one, or its spam notice. */
-    fun cancel(threadId: Long, folder: Int) = manager.cancel(if (folder == Folder.SPAM) TAG_SPAM else TAG_THREAD, threadId.toInt())
+    /** One notification per message, tagged with its thread and folder so a thread's can be found among those showing. */
+    private fun messageTag(threadId: Long, folder: Int) = (if (folder == Folder.SPAM) TAG_SPAM_PREFIX else TAG_MESSAGE_PREFIX) + threadId
+
+    private fun postForMessage(message: MessageEntity, folder: Int, builder: NotificationCompat.Builder) {
+        makeRoom()
+        post(messageTag(message.threadId, folder), message.id, builder)
+    }
+
+    /**
+     * Android shows at most [MAX_SHOWN] notifications per app and refuses new ones past that, so the oldest message
+     * notifications make room for a new one (their messages stay unread).
+     */
+    private fun makeRoom() {
+        val shown = active()
+        val excess = shown.size - (MAX_SHOWN - 1)
+        if (excess <= 0) return
+        shown.filter { it.tag?.startsWith(TAG_MESSAGE_PREFIX) == true || it.tag?.startsWith(TAG_SPAM_PREFIX) == true }
+            .sortedBy { it.postTime }
+            .take(excess)
+            .forEach { manager.cancel(it.tag, it.id) }
+    }
+
+    private fun active(): List<StatusBarNotification> =
+        runCatching { context.getSystemService(NotificationManager::class.java).activeNotifications.toList() }.getOrDefault(emptyList())
 
     /**
      * Id of a rescan's or re-check's progress notice: untagged, like a foreground-service notification, and one per work
@@ -226,6 +255,13 @@ class MessageNotifier(
         PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
     )
 
+    /** Sent when the user swipes [messageId]'s notification away or clears it, not when Sift cancels it or it's tapped. */
+    private fun dismissed(messageId: Long): PendingIntent = PendingIntent.getBroadcast(
+        context, messageId.toInt(),
+        Intent(context, NotificationDismissedReceiver::class.java).putExtra(NotificationDismissedReceiver.EXTRA_MESSAGE_ID, messageId),
+        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
+    )
+
     private fun openThread(threadId: Long, folder: Int): PendingIntent = PendingIntent.getActivity(
         context, threadId.toInt(), MainActivity.threadIntent(context, threadId, folder).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK),
         PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT,
@@ -235,9 +271,22 @@ class MessageNotifier(
         PhoneNumberUtils.formatNumber(address, Locale.getDefault().country.ifEmpty { "US" }) ?: address
 
     private companion object {
-        const val TAG_THREAD = "thread"
-        const val TAG_SPAM = "spam"
+        const val TAG_MESSAGE_PREFIX = "message:"
+        const val TAG_SPAM_PREFIX = "spam:"
         const val TAG_MMS = "mms"
         const val TAG_SCAN_DONE = "scan_done"
+        const val MAX_SHOWN = 50
+    }
+}
+
+/** A message's notification was swiped away or cleared: the user has seen it, so the message is read. */
+class NotificationDismissedReceiver : BroadcastReceiver() {
+    override fun onReceive(context: Context, intent: Intent) {
+        val id = intent.getLongExtra(EXTRA_MESSAGE_ID, -1).takeIf { it >= 0 } ?: return
+        runAsync(context, 8_000) { it.repository.markRead(listOf(id)) }
+    }
+
+    companion object {
+        const val EXTRA_MESSAGE_ID = "messageId"
     }
 }

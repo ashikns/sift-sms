@@ -264,9 +264,9 @@ class ClassifyPendingWorker(context: Context, params: WorkerParameters) : Corout
             val computed = graph.coordinator.compute(message) ?: continue
             val applied = graph.coordinator.apply(computed)
             if (applied.effectiveLabel == LabelCode.SPAM) {
-                graph.notifier.cancelThread(message.threadId)
+                graph.notifier.cancelMessage(message)
             } else if (!applied.notified && !message.read) {
-                graph.notifier.notifyThread(message.threadId, alert = true)
+                graph.notifier.notifyMessage(message)
             }
             graph.db.classifications().markNotified(id)
         }

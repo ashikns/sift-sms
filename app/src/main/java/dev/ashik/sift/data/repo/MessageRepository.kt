@@ -107,12 +107,15 @@ class MessageRepository(
     }
 
     /** Marks the unread incoming messages of [threadId] that are in [folder] read: opening that view of it. */
-    suspend fun markRead(threadId: Long, folder: Int) {
-        val ids = db.messages().unreadIdsIn(threadId, folder)
+    suspend fun markRead(threadId: Long, folder: Int) = markRead(db.messages().unreadIdsIn(threadId, folder))
+
+    /** Marks messages read, in the provider first, and rebuilds their conversations (a dismissed notification's message). */
+    suspend fun markRead(ids: List<Long>) {
         if (ids.isEmpty()) return
         withContext(Dispatchers.IO) { runCatching { gateway.markRead(ids) } }
         db.withWriteTransaction {
-            if (ids.chunked(500).sumOf { db.messages().markRead(it) } > 0) projector.rebuild(listOf(threadId))
+            val threads = ids.chunked(500).flatMap { db.messages().threadsOf(it) }.distinct()
+            if (ids.chunked(500).sumOf { db.messages().markRead(it) } > 0) projector.rebuild(threads)
         }
     }
 
