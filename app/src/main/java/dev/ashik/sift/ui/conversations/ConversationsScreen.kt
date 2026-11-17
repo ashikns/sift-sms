@@ -77,8 +77,10 @@ import dev.ashik.sift.data.db.Folder
 import dev.ashik.sift.data.db.LabelCode
 import dev.ashik.sift.data.db.MsgType
 import dev.ashik.sift.data.db.SearchableMessage
+import dev.ashik.sift.notifications.ThreadView
 import dev.ashik.sift.ui.components.Avatar
 import dev.ashik.sift.ui.components.FilterListIcon
+import dev.ashik.sift.ui.components.MutedIcon
 import dev.ashik.sift.ui.components.displayAddress
 import dev.ashik.sift.ui.components.highlighted
 import dev.ashik.sift.ui.components.rememberGraph
@@ -94,8 +96,9 @@ fun ConversationsScreen(onOpenThread: (ThreadKey) -> Unit, onOpenSettings: () ->
     val spam by vm.spam.collectAsStateWithLifecycle()
     val scan by vm.scan.collectAsStateWithLifecycle()
     val search by vm.search.collectAsStateWithLifecycle()
+    val muted by vm.muted.collectAsStateWithLifecycle()
     ConversationsContent(
-        inbox = inbox, spam = spam, scan = scan, search = search,
+        inbox = inbox, spam = spam, muted = muted, scan = scan, search = search,
         onOpenThread = onOpenThread, onOpenSettings = onOpenSettings,
         onSearch = vm::setQuery, onDelete = vm::delete,
     )
@@ -106,6 +109,7 @@ fun ConversationsScreen(onOpenThread: (ThreadKey) -> Unit, onOpenSettings: () ->
 fun ConversationsContent(
     inbox: List<ConversationRow>?,
     spam: List<ConversationRow>?,
+    muted: Set<ThreadView>,
     scan: ScanProgress?,
     search: SearchResults?,
     onOpenThread: (ThreadKey) -> Unit,
@@ -225,6 +229,7 @@ fun ConversationsContent(
                         ConversationItem(
                             row = hit.row,
                             selected = id in selection,
+                            muted = ThreadView(id, folder) in muted,
                             onClick = {
                                 if (selection.isNotEmpty()) {
                                     selection = selection.toggle(id)
@@ -324,6 +329,7 @@ private fun TabLabel(text: String, count: Int) {
 fun ConversationItem(
     row: ConversationRow,
     selected: Boolean,
+    muted: Boolean,
     onClick: () -> Unit,
     onLongClick: () -> Unit,
     match: SearchableMessage? = null,
@@ -371,7 +377,15 @@ fun ConversationItem(
         trailingContent = {
             Column(horizontalAlignment = Alignment.End) {
                 Text(shortTime(LocalContext.current, match?.date ?: c.latestDate), style = MaterialTheme.typography.labelSmall)
-                if (unread) Badge(Modifier.padding(top = 4.dp)) { Text(c.unreadCount.toString()) }
+                if (muted || unread) {
+                    Row(
+                        Modifier.padding(top = 4.dp), verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(4.dp),
+                    ) {
+                        if (muted) MutedIcon()
+                        if (unread) Badge { Text(c.unreadCount.toString()) }
+                    }
+                }
             }
         },
     )

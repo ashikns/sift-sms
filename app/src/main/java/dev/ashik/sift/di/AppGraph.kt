@@ -6,6 +6,7 @@ import dev.ashik.sift.data.contacts.ContactsRepository
 import dev.ashik.sift.data.db.AppDatabase
 import dev.ashik.sift.data.repo.ConversationProjector
 import dev.ashik.sift.data.repo.MessageRepository
+import dev.ashik.sift.data.settings.MuteRepository
 import dev.ashik.sift.data.settings.SettingsRepository
 import dev.ashik.sift.data.sync.SyncEngine
 import dev.ashik.sift.incoming.IncomingSmsHandler
@@ -41,6 +42,7 @@ class AppGraph(private val context: Context) {
 
     val db: AppDatabase by lazy { AppDatabase.build(context) }
     val settings by lazy { SettingsRepository(context) }
+    val mutes by lazy { MuteRepository(context) }
     val role by lazy { DefaultSmsRole(context) }
     val normalizer by lazy { AddressNormalizer.forContext(context) }
     val gateway by lazy { SmsProviderGateway(context) }
@@ -57,10 +59,10 @@ class AppGraph(private val context: Context) {
     val rescore by lazy { RescoreService(db, coordinator, projector, repository) }
     val visibleThread = VisibleThreadTracker()
     val shortcuts by lazy { ConversationShortcuts(context) }
-    val notifier by lazy { MessageNotifier(context, db, shortcuts) }
+    val notifier by lazy { MessageNotifier(context, db, shortcuts, mutes) }
     val feedback by lazy { FeedbackService(db, engine, rescore, projector, notifier, normalizer, scheduler, appScope) }
     val scheduler by lazy { WorkScheduler(context) }
-    val sync by lazy { SyncEngine(db, gateway, repository, projector, role, scheduler, contacts) }
+    val sync by lazy { SyncEngine(db, gateway, repository, projector, role, scheduler, contacts, mutes) }
     val incoming by lazy {
         IncomingSmsHandler(db, gateway, repository, coordinator, notifier, settings, visibleThread, scheduler, appScope)
     }

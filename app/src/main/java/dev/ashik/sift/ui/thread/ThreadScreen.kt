@@ -88,6 +88,7 @@ import dev.ashik.sift.spam.CueCodec
 import dev.ashik.sift.spamcore.Reason
 import dev.ashik.sift.spamcore.SenderKind
 import dev.ashik.sift.spamcore.UserLabel
+import dev.ashik.sift.ui.components.MutedIcon
 import dev.ashik.sift.ui.components.dayHeader
 import dev.ashik.sift.ui.components.displayAddress
 import dev.ashik.sift.ui.components.highlighted
@@ -109,6 +110,8 @@ fun ThreadScreen(key: ThreadKey, onBack: () -> Unit) {
     val vm = viewModel(key = "thread_${key.threadId}_${key.folder}_${key.address}") { ThreadViewModel(graph, key) }
     val conversation by vm.conversation.collectAsStateWithLifecycle()
     val messages by vm.messages.collectAsStateWithLifecycle()
+    val muted by vm.muted.collectAsStateWithLifecycle()
+    val notifies by vm.notifies.collectAsStateWithLifecycle()
     val snackbar = remember { SnackbarHostState() }
     var why by remember { mutableStateOf<ThreadMessageRow?>(null) }
     var menu by remember { mutableStateOf(false) }
@@ -170,7 +173,10 @@ fun ThreadScreen(key: ThreadKey, onBack: () -> Unit) {
                 },
                 title = {
                     Column {
-                        Text(title, maxLines = 1)
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Text(title, maxLines = 1, modifier = Modifier.weight(1f, fill = false))
+                            if (muted) MutedIcon()
+                        }
                         if (conversation?.displayName != null) {
                             Text(displayAddress(address), style = MaterialTheme.typography.bodySmall)
                         }
@@ -187,6 +193,13 @@ fun ThreadScreen(key: ThreadKey, onBack: () -> Unit) {
                                         menu = false
                                         context.startActivity(Intent(Intent.ACTION_DIAL, Uri.parse("tel:$address")))
                                     },
+                                )
+                            }
+                            if (messages?.isNotEmpty() == true && (muted || notifies)) {
+                                DropdownMenuItem(
+                                    text = { Text(stringResource(if (muted) R.string.action_unmute else R.string.action_mute)) },
+                                    onClick = { menu = false; vm.setMuted(!muted) },
+                                    modifier = Modifier.testTag("menu_mute"),
                                 )
                             }
                             if (messages?.isNotEmpty() == true) {

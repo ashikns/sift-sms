@@ -75,6 +75,9 @@
     <string name="action_details">Why?</string>
     <string name="action_call">Call</string>
     <string name="action_delete_conversation">Delete conversation</string>
+    <string name="action_mute">Mute</string>
+    <string name="action_unmute">Unmute</string>
+    <string name="muted">Muted</string>
     <string name="action_mark_spam">Mark as spam</string>
     <string name="delete_message_title">Delete message?</string>
 

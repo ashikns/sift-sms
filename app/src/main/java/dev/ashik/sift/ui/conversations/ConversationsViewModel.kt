@@ -8,6 +8,7 @@ import androidx.work.WorkManager
 import dev.ashik.sift.data.db.ConversationRow
 import dev.ashik.sift.data.db.Folder
 import dev.ashik.sift.di.AppGraph
+import dev.ashik.sift.notifications.ThreadView
 import dev.ashik.sift.spam.work.BackfillClassifyWorker
 import dev.ashik.sift.spam.work.WorkScheduler
 import kotlinx.coroutines.Dispatchers
@@ -34,6 +35,9 @@ class ConversationsViewModel(private val graph: AppGraph, context: Context) : Vi
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
     val spam: StateFlow<List<ConversationRow>?> = graph.db.conversations().observeFolder(Folder.SPAM)
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
+
+    /** The conversations muted in each tab. */
+    val muted: StateFlow<Set<ThreadView>> = graph.mutes.flow.stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), emptySet())
 
     private val query = MutableStateFlow("")
 

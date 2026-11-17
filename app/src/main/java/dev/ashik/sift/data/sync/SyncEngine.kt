@@ -9,6 +9,7 @@ import dev.ashik.sift.data.db.MsgType
 import dev.ashik.sift.data.repo.ConversationProjector
 import dev.ashik.sift.data.repo.MessageMapping
 import dev.ashik.sift.data.repo.MessageRepository
+import dev.ashik.sift.data.settings.MuteRepository
 import dev.ashik.sift.spam.work.WorkScheduler
 import dev.ashik.sift.telephony.DefaultSmsRole
 import dev.ashik.sift.telephony.ProviderSms
@@ -87,6 +88,7 @@ class SyncEngine(
     private val role: DefaultSmsRole,
     private val scheduler: WorkScheduler,
     private val contacts: ContactsRepository,
+    private val mutes: MuteRepository,
 ) {
     private val mutex = Mutex()
 
@@ -99,10 +101,14 @@ class SyncEngine(
         scheduler.enqueueSync(markInitialDone = true)
     }
 
-    /** Diffs every provider row against the mirror (new, changed and deleted rows) and classifies what it imported. */
+    /**
+     * Diffs every provider row against the mirror (new, changed and deleted rows) and classifies what it imported. Then
+     * the mirror has every thread, so the mutes of gone ones are forgotten (Sift's own deletes also end up here).
+     */
     suspend fun fullReconcile() = mutex.withLock {
         if (!role.isHeldNow()) return@withLock
         if (fullLocked() > 0) scheduler.enqueueBackfill()
+        mutes.retainThreads(db.messages().threadIds().toSet())
     }
 
     private suspend fun fullLocked(): Int {

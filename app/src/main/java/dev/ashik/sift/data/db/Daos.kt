@@ -55,6 +55,9 @@ interface MessageDao {
     @Query("SELECT DISTINCT threadId FROM messages WHERE id IN (:ids)")
     suspend fun threadsOf(ids: List<Long>): List<Long>
 
+    @Query("SELECT DISTINCT threadId FROM messages")
+    suspend fun threadIds(): List<Long>
+
     @Query("UPDATE messages SET read = 1 WHERE id IN (:ids) AND read = 0")
     suspend fun markRead(ids: List<Long>): Int
 

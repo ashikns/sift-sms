@@ -14,6 +14,10 @@ count, and both tabs' badges count conversations with unread messages. The filte
 shows only unread conversations (until Sift is closed). Deleting a conversation from a tab deletes only its messages in
 that tab.
 
+Mute, in an open conversation's menu, works per tab too: the conversation's new messages in that tab still arrive unread
+and count in the badge, but post no notification, until you choose Unmute. A muted conversation shows a crossed-out bell
+in the list and by its name. Spam offers Mute only when spam notifications are on in Settings.
+
 Search narrows each tab to the conversations whose sender's name or number, or one of whose messages in that tab,
 matches, ignoring case, spaces and punctuation ("hdfc salary" finds "HDFC-Salary", "98765 43210" finds
 "+919876543210"). A conversation that matched by a message shows its newest matching one, and opening it scrolls to that

@@ -8,6 +8,7 @@ import androidx.compose.ui.semantics.SemanticsProperties
 import androidx.compose.ui.test.assert
 import androidx.compose.ui.test.assertIsDisplayed
 import androidx.compose.ui.test.getBoundsInRoot
+import androidx.compose.ui.test.hasContentDescription
 import androidx.compose.ui.test.hasText
 import androidx.compose.ui.test.junit4.createComposeRule
 import androidx.compose.ui.test.longClick
@@ -25,6 +26,7 @@ import dev.ashik.sift.data.db.LabelCode
 import dev.ashik.sift.data.db.MsgType
 import dev.ashik.sift.data.db.SearchableMessage
 import dev.ashik.sift.data.db.ThreadMessageRow
+import dev.ashik.sift.notifications.ThreadView
 import dev.ashik.sift.ui.conversations.ConversationsContent
 import dev.ashik.sift.ui.conversations.SearchIndex
 import dev.ashik.sift.ui.conversations.SearchResults
@@ -55,13 +57,13 @@ class ConversationsUiTest {
     /** The conversation list, searching [messages] like the view model does. */
     private fun show(
         inbox: List<ConversationRow>, spam: List<ConversationRow>, messages: List<SearchableMessage> = emptyList(),
-        onOpenThread: (ThreadKey) -> Unit = {},
+        muted: Set<ThreadView> = emptySet(), onOpenThread: (ThreadKey) -> Unit = {},
     ) = compose.setContent {
         val index = remember { SearchIndex(messages) }
         var search by remember { mutableStateOf<SearchResults?>(null) }
         SiftTheme {
             ConversationsContent(
-                inbox = inbox, spam = spam, scan = null, search = search,
+                inbox = inbox, spam = spam, muted = muted, scan = null, search = search,
                 onOpenThread = onOpenThread, onOpenSettings = {},
                 onSearch = { q -> search = SearchText.key(q).takeIf { it.isNotEmpty() }?.let { index.search(inbox, spam, it) } },
                 onDelete = { _, _ -> },
@@ -115,6 +117,19 @@ class ConversationsUiTest {
         compose.onNodeWithTag("tab_spam").performClick()
         compose.onNodeWithTag("conversation_1").performClick()
         assertEquals(listOf(ThreadKey(1, Folder.INBOX), ThreadKey(1, Folder.SPAM)), opened)
+    }
+
+    @Test
+    fun aMutedConversationIsMarkedOnlyInTheTabItWasMutedIn() {
+        show(
+            listOf(row(1, "Rs 2,500 debited from a/c"), row(2, "Your bill is paid")),
+            listOf(row(1, "Get a loan in 5 minutes", folder = Folder.SPAM)),
+            muted = setOf(ThreadView(1, Folder.INBOX)),
+        )
+        compose.onNodeWithTag("conversation_1").assert(hasContentDescription("Muted"))
+        compose.onNodeWithTag("conversation_2").assert(hasContentDescription("Muted").not())
+        compose.onNodeWithTag("tab_spam").performClick()
+        compose.onNodeWithTag("conversation_1").assert(hasContentDescription("Muted").not())
     }
 
     @Test

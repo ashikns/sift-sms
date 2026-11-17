@@ -3,9 +3,11 @@ package dev.ashik.sift.ui.thread
 import androidx.lifecycle.ViewModel
 import androidx.lifecycle.viewModelScope
 import dev.ashik.sift.data.db.ConversationRow
+import dev.ashik.sift.data.db.Folder
 import dev.ashik.sift.data.db.MsgType
 import dev.ashik.sift.data.db.ThreadMessageRow
 import dev.ashik.sift.di.AppGraph
+import dev.ashik.sift.notifications.ThreadView
 import dev.ashik.sift.spamcore.UserLabel
 import dev.ashik.sift.ui.navigation.ThreadKey
 import kotlinx.coroutines.ExperimentalCoroutinesApi
@@ -17,6 +19,7 @@ import kotlinx.coroutines.flow.SharingStarted
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.flatMapLatest
 import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
 
@@ -34,6 +37,15 @@ class ThreadViewModel(private val graph: AppGraph, key: ThreadKey) : ViewModel()
     val messages: StateFlow<List<ThreadMessageRow>?> = threadId
         .flatMapLatest { id -> if (id == null) flowOf(emptyList()) else graph.db.messages().observeThread(id, folder) }
         .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), null)
+
+    /** Whether this view of the thread is muted: its new messages post no notification. */
+    val muted: StateFlow<Boolean> = threadId
+        .flatMapLatest { id -> if (id == null) flowOf(false) else graph.mutes.flow.map { ThreadView(id, folder) in it } }
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), false)
+
+    /** Whether this tab notifies at all, so muting it means something: Inbox does, Spam only with spam notifications on. */
+    val notifies: StateFlow<Boolean> = (if (folder == Folder.INBOX) flowOf(true) else graph.settings.flow.map { it.spamNotifications })
+        .stateIn(viewModelScope, SharingStarted.WhileSubscribed(5_000), folder == Folder.INBOX)
 
     /** For each mark, the job that re-checks this thread with the retrained model. */
     private val _rechecks = MutableSharedFlow<Job>(extraBufferCapacity = 4)
@@ -53,6 +65,11 @@ class ThreadViewModel(private val graph: AppGraph, key: ThreadKey) : ViewModel()
 
     fun markMessage(messageId: Long, label: UserLabel) = viewModelScope.launch {
         graph.feedback.markMessages(listOf(messageId), label)?.let { _rechecks.emit(it) }
+    }
+
+    fun setMuted(muted: Boolean) {
+        val id = threadId.value ?: return
+        viewModelScope.launch { graph.mutes.setMuted(ThreadView(id, folder), muted) }
     }
 
     fun deleteMessage(messageId: Long) = viewModelScope.launch { runCatching { graph.repository.deleteMessages(listOf(messageId)) } }

@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # End-to-end checks on the emulator: real SMS delivery (adb emu sms send), spam placement, notifications,
-# one sender in both tabs, multipart, learning from feedback, the learning entries page, a rescan of all history, the re-check after a
+# one sender in both tabs, mute, multipart, learning from feedback, the learning entries page, a rescan of all history, the re-check after a
 # retrain, role loss + reconcile, Doze, search. Emulator only.
 #
 #   scripts/emulator.sh          # boot the AVD (once)
@@ -148,6 +148,41 @@ spam_view_read() { [[ "$(conv_in "$(num 9)" 1 unreadCount)" == "0" ]]; }
 wait_until 10 spam_view_read && pass "opening its Spam view marks the scam read" || fail "Spam unread=$(conv_in "$(num 9)" 1 unreadCount)"
 [[ "$(conv_in "$(num 9)" 0 unreadCount)" == "1" ]] && pass "its Inbox message stays unread" || fail "Inbox unread=$(conv_in "$(num 9)" 0 unreadCount)"
 $A shell input keyevent KEYCODE_HOME
+
+step "Mute"
+# Muting a conversation in Inbox stops its notifications there while its messages still arrive unread. Spam offers Mute
+# only with spam notifications on (they're off here).
+MUTE1="Your table for two is confirmed for 8 pm $RUN"
+MUTE2="Reminder: your table is held for 15 minutes $RUN"
+MUTE3="Thanks for dining with us, see you soon $RUN"
+open_view() { $A shell am start -W -a android.intent.action.VIEW -d "'sift://thread/$(conv_in "$1" "$2" threadId)?folder=$2'" -n "$PKG/.ui.MainActivity" >/dev/null; sleep 1; }
+menu_offers() { ui_dump; ui_find "$1" >/dev/null; }
+send_sms "$(num 11)" "$MUTE1"
+wait_until 15 notified "$MUTE1" || fail "no notification for the first message"
+open_view "$(num 11)" 0
+ui_tap "More options" && sleep 1 && ui_tap "Mute" && sleep 1
+ui_has "Muted" && pass "Mute marks the open conversation muted" || fail "no Muted icon after tapping Mute"
+$A shell input keyevent KEYCODE_HOME
+send_sms "$(num 11)" "$MUTE2"
+mute_unread() { [[ "$(conv_in "$(num 11)" 0 unreadCount)" == "1" ]]; }
+wait_until 15 mute_unread && pass "a muted conversation's new message arrives unread" || fail "unread=$(conv_in "$(num 11)" 0 unreadCount)"
+idle
+sleep 2
+notified "$MUTE2" && fail "a muted conversation's message was notified" || pass "a muted conversation's message isn't notified"
+$A shell am start -W -f 0x10008000 -n "$PKG/.ui.MainActivity" >/dev/null # new, cleared task: start at the Inbox
+sleep 1
+ui_has "Muted" && pass "the list marks it muted" || fail "no Muted icon in the list"
+open_view "$(num 11)" 0
+ui_tap "More options" && sleep 1 && ui_tap "Unmute" && sleep 1
+! ui_has "Muted" && pass "Unmute clears it" || fail "still muted after Unmute"
+open_view "$(num 9)" 1
+ui_tap "More options" && sleep 1
+menu_offers "Delete conversation" && ! menu_offers "Mute" && pass "Spam doesn't offer Mute with spam notifications off" \
+  || fail "the Spam view's menu: $(menu_offers "Mute" && echo "offers Mute" || echo "isn't open")"
+$A shell input keyevent KEYCODE_BACK
+$A shell input keyevent KEYCODE_HOME
+send_sms "$(num 11)" "$MUTE3"
+wait_until 15 notified "$MUTE3" && pass "after Unmute its messages notify again" || fail "no notification after Unmute"
 
 step "Multipart"
 LONG=$(printf 'Long message %s part ' "$RUN"; for i in $(seq 1 40); do printf 'word%02d ' "$i"; done)

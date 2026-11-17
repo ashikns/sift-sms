@@ -22,6 +22,7 @@ import dev.ashik.sift.R
 import dev.ashik.sift.data.db.AppDatabase
 import dev.ashik.sift.data.db.Folder
 import dev.ashik.sift.data.db.MessageEntity
+import dev.ashik.sift.data.settings.MuteRepository
 import dev.ashik.sift.spam.FolderMoves
 import dev.ashik.sift.telephony.receiver.runAsync
 import dev.ashik.sift.ui.MainActivity
@@ -72,6 +73,7 @@ class MessageNotifier(
     private val context: Context,
     private val db: AppDatabase,
     private val shortcuts: ConversationShortcuts,
+    private val mutes: MuteRepository,
 ) {
     private val manager = NotificationManagerCompat.from(context)
 
@@ -95,9 +97,10 @@ class MessageNotifier(
         )
     }
 
-    /** Posts [message]'s own notification; the sender's earlier ones stay as they are. */
+    /** Posts [message]'s own notification, unless its conversation is muted in Inbox; the sender's earlier ones stay. */
     suspend fun notifyMessage(message: MessageEntity) {
         val threadId = message.threadId
+        if (mutes.isMuted(ThreadView(threadId, Folder.INBOX))) return
         val row = db.conversations().observe(threadId).first() ?: return
         val conv = row.conversation
         val name = row.displayName ?: displayAddress(conv.address)
@@ -126,8 +129,9 @@ class MessageNotifier(
         postForMessage(message, Folder.INBOX, builder)
     }
 
-    /** Silent notice for one message filtered as spam (only when the user opted in). */
+    /** Silent notice for one message filtered as spam (only when the user opted in), unless muted in Spam. */
     suspend fun notifySpam(message: MessageEntity) {
+        if (mutes.isMuted(ThreadView(message.threadId, Folder.SPAM))) return
         val row = db.conversations().observe(message.threadId).first() ?: return
         val name = row.displayName ?: displayAddress(row.conversation.address)
         val builder = NotificationCompat.Builder(context, Channels.SPAM)
