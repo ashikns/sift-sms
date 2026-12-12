@@ -49,10 +49,12 @@ calibrate:
 knn:
   tau_ham: 0.90
 personalization:
-  # "Light retraining", the user's chosen trade-off: the embedding and metadata blocks stay frozen and the sparse
-  # n-gram weights learn from marks with hash prior 4.0 (s08 --confirm: resent scams 65% caught, similar legit kept
-  # 75%, ~1.6 pt drift risk). The sender × content weights (snd) learn from marks too; they only move for the marked
-  # message's own sender, so s08 also tries weaker priors for them.
-  priors: {hash: 4.0, snd: 0.5}
+  # "Light retraining", the user's chosen trade-off: the embedding and metadata blocks stay frozen, the sparse n-gram
+  # weights stay light and the sender × content weights (snd), which only move for the marked message's own sender,
+  # learn strongly. Each mark is trained against its tab's cutoff (head.Targets), which pushes harder than plain log
+  # loss; hash prior 16 keeps that push off borderline legit messages that merely share common words (with hash 4 a
+  # diligent user got 1.6 more false positives per stream). s08 --confirm: resent scams 76% caught, similar legit kept
+  # 100%, no drift.
+  priors: {hash: 16.0, snd: 0.25}
   weights: {spam: 1.0, ham: 1.0, cluster_cap: 2.0, cluster_cos: 0.8}
   debounce_ms: 3000

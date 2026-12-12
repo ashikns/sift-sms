@@ -4,10 +4,13 @@ import numpy as np
 import pytest
 
 from smsml.features import N_META, SENDER_SLICE
-from smsml.head import EMBED_DIM, FROZEN, Example, Head, Priors, Weighting, empty_head, example_weights, personalize
+from smsml.head import (EMBED_DIM, FROZEN, Example, Head, Priors, Targets, Weighting, empty_head, example_weights,
+                        personalize)
 
 EMPTY_IDX = np.zeros(0, dtype=np.int32)
 EMPTY_VAL = np.zeros(0, dtype=np.float32)
+# Cutoff logits like the shipped bundle's: Balanced Spam ≈ 4, Possible spam ≈ 0.
+TARGETS = Targets(spam=4.0, ham=0.0)
 
 
 def small_head(seed: int = 3) -> Head:
@@ -59,7 +62,7 @@ def test_personalize_learns_the_snd_block_only_where_examples_have_a_sender():
     rng = np.random.default_rng(2)
     examples = [example(rng, 0, [5, 300], [0.6, 0.8], 1), example(rng, 1, [], [], 2), example(rng, 0, [7], [1.0], 3)]
     weights = example_weights(examples, Weighting(cluster_cos=2.0))
-    out = personalize(head, examples, weights, Priors(embed=FROZEN, meta=FROZEN, hash=1.0, snd=0.25))
+    out = personalize(head, examples, weights, Priors(embed=FROZEN, meta=FROZEN, hash=1.0, snd=0.25), TARGETS)
     changed = np.flatnonzero(out.w_snd != head.w_snd)
     assert set(changed.tolist()) <= {5, 7, 300} and changed.size > 0
     assert out.w_snd[300] < head.w_snd[300]  # a ham example pulls its SND weights down
@@ -75,7 +78,7 @@ def test_snd_and_hash_blocks_are_separate_with_their_own_priors():
     # One example whose n-gram and SND vectors are the same single bucket: at the optimum λ·Δw equals the same
     # gradient for both blocks, so the steps are inversely proportional to the priors.
     e = example(rng, 1, [123], [1.0], 1, hash_idx=[123])
-    out = personalize(head, [e], np.ones(1), Priors(embed=FROZEN, meta=FROZEN, hash=1.0, snd=4.0))
+    out = personalize(head, [e], np.ones(1), Priors(embed=FROZEN, meta=FROZEN, hash=1.0, snd=4.0), TARGETS)
     dh, ds = float(out.w_hash[123]), float(out.w_snd[123])
     assert dh > 0 and ds > 0
     assert dh * 1.0 == pytest.approx(ds * 4.0, rel=1e-5)
@@ -86,7 +89,25 @@ def test_frozen_snd_prior_pins_the_block_and_sender_types_never_move():
     rng = np.random.default_rng(5)
     examples = [example(rng, i % 2, [5, 7, 300], [0.5, 0.5, 0.7071], i) for i in range(6)]
     weights = example_weights(examples, Weighting(cluster_cos=2.0))
-    out = personalize(head, examples, weights, Priors(snd=FROZEN))
+    out = personalize(head, examples, weights, Priors(snd=FROZEN), TARGETS)
     assert np.array_equal(out.w_snd, head.w_snd)
     assert np.array_equal(out.w_meta[SENDER_SLICE], head.w_meta[SENDER_SLICE])
     assert not np.array_equal(out.w_hash, head.w_hash)
+
+
+def test_each_mark_is_trained_against_its_cutoff():
+    # A message the base model already scores at p ≈ 0.95 is nearly right for plain logistic loss (target 0), so a spam
+    # mark leaves it below a cutoff of 4; trained against that cutoff, the same mark carries it past.
+    head = replace(empty_head(), bias=3.0)
+    rng = np.random.default_rng(6)
+    priors = Priors(embed=FROZEN, meta=FROZEN, hash=0.5, snd=0.5)
+
+    def z_after(e: Example, targets: Targets) -> float:
+        out = personalize(head, [e], np.ones(1), priors, targets)
+        return out.z(e.emb, e.meta, e.idx, e.val, e.snd_idx, e.snd_val)
+
+    spam = example(rng, 1, [42], [1.0], 1, hash_idx=[42])
+    assert z_after(spam, Targets(spam=0.0, ham=0.0)) < 4.0 < z_after(spam, TARGETS)
+    # A not-spam mark is measured against the ham target: a lower one pushes its message further down.
+    ham = example(rng, 0, [42], [1.0], 2, hash_idx=[42])
+    assert z_after(ham, Targets(spam=4.0, ham=-2.0)) < z_after(ham, TARGETS)

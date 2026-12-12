@@ -93,10 +93,10 @@ def case(raw: str, sender: str | None, res: Resources, wp: WordPiece, idf: np.nd
 
 def trainer_fixture(seed: int = 99) -> dict:
     """A compact random problem + the exact MAP optimum, for spamcore's trainer parity test. SND buckets partly share
-    indices with the n-gram ones (the two blocks must stay separate), some examples have no sender, and each block
-    has its own prior."""
+    indices with the n-gram ones (the two blocks must stay separate), some examples have no sender, each block has its
+    own prior, and spam and ham marks have different nonzero targets."""
     from smsml.features import N_META
-    from smsml.head import EMBED_DIM, Example, Priors, Weighting, empty_head, example_weights, personalize
+    from smsml.head import EMBED_DIM, Example, Priors, Targets, Weighting, empty_head, example_weights, personalize
 
     rng = np.random.default_rng(seed)
     pool = rng.choice(1 << 18, size=600, replace=False)
@@ -147,7 +147,8 @@ def trainer_fixture(seed: int = 99) -> dict:
     weighting = Weighting(cluster_cos=0.8)
     weights = example_weights(examples, weighting)
     priors = Priors(embed=1.0, meta=4.0, hash=0.5, snd=2.0)
-    out = personalize(head, examples, weights, priors)
+    targets = Targets(spam=1.5, ham=-0.5)
+    out = personalize(head, examples, weights, priors, targets)
     active = np.unique(np.concatenate([e.idx for e in examples]))
     snd_active = np.unique(np.concatenate([e.snd_idx for e in examples]))
     return {
@@ -158,6 +159,7 @@ def trainer_fixture(seed: int = 99) -> dict:
         },
         "weighting": weighting.__dict__,
         "priors": priors.__dict__,
+        "targets": targets.__dict__,
         "examples": [
             {"key": e.key, "label": e.label, "created_at": i,
              "emb": None if e.emb is None else e.emb.tolist(), "meta": e.meta.tolist(),

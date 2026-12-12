@@ -5,6 +5,7 @@ import dev.ashik.sift.spamcore.features.Features
 import dev.ashik.sift.spamcore.features.SparseVector
 import dev.ashik.sift.spamcore.head.HeadCodec.Block
 import kotlin.math.exp
+import kotlin.math.ln
 
 /**
  * score_v2 (ml/SPEC.md); mirrors ml/src/smsml/head.py. Immutable: personalization produces a new instance that
@@ -122,6 +123,8 @@ class LinearHead(
         const val EMBED_DIM = 384
 
         fun sigmoid(z: Double): Double = if (z >= 0) 1.0 / (1.0 + exp(-z)) else exp(z).let { it / (1.0 + it) }
+
+        fun logit(p: Double): Double = ln(p / (1.0 - p))
 
         fun fromBlocks(b: Map<String, Block>): LinearHead {
             fun f32(name: String) = (b[name] as? Block.F32)?.data ?: throw HeadCodec.FormatException("missing $name")

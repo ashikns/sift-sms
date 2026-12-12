@@ -1,6 +1,6 @@
 {
-  "bundle_version": "2026.10.28-3a915978",
-  "created_utc": "2026-10-28T00:49:18+00:00",
+  "bundle_version": "2026.12.12-2d2d8109",
+  "created_utc": "2026-12-12T01:47:08+00:00",
   "encoder": {
     "base_model": "sentence-transformers/all-MiniLM-L6-v2@1110a243fdf4706b3f48f1d95db1a4f5529b4d41",
     "dim": 384,
@@ -90,22 +90,22 @@
       "pr_auc_int8_minus_fp32": 5.699549858517727e-05
     },
     "learning": {
-      "diligent_cost_ratio": 1.0162162162162163,
-      "diligent_repeat_campaign_error_ratio": 0.5589993933327643,
+      "diligent_cost_ratio": 1.0108108108108107,
+      "diligent_repeat_campaign_error_ratio": 0.5296550617279067,
       "flagged_legit_variants_kept": 1.0,
       "flagged_legit_variants_kept_base": 0.25,
-      "missed_scam_variants_caught": 0.7533333333333333,
+      "missed_scam_variants_caught": 0.755,
       "missed_scam_variants_caught_base": 0.08083333333333333,
-      "noisy_cost_ratio": 1.0064864864864864,
+      "noisy_cost_ratio": 1.0194594594594595,
       "params": {
         "embed": 1000000.0,
         "ham": 1.0,
-        "hash": 4.0,
+        "hash": 16.0,
         "meta": 1000000.0,
         "snd": 0.25,
         "tau_spam": 0.8
       },
-      "spam_only_cost_ratio": 1.0205405405405406,
+      "spam_only_cost_ratio": 1.0162162162162163,
       "spam_only_probe_fpr_delta": 0.0
     },
     "test": {
@@ -157,7 +157,7 @@
     "debounce_ms": 3000,
     "priors": {
       "embed": 1000000.0,
-      "hash": 4.0,
+      "hash": 16.0,
       "meta": 1000000.0,
       "snd": 0.25
     },

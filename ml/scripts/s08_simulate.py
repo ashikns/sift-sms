@@ -11,7 +11,8 @@ and no SND vector, so for them the snd prior is a no-op.
   noisy      like diligent, but 5% of marks are wrong
 Each message is decided like the engine does, from its own content (near-duplicate memory → model → OTP
 guardrail). The user's marks are the only training signal: each one updates the memory immediately and the head is
-retrained (MAP). The probe set measures drift (legit messages a retrain newly flags).
+retrained (MAP, each mark against the cutoff its label asks for: head.Targets). The probe set measures drift (legit
+messages a retrain newly flags).
 Cost = 5·FP + 1·FN. Picks the grid point with the lowest diligent-user cost whose spam_only probe-FPR increase
 stays ≤ 0.3 points, and writes data/work/personalization.json.
 """
@@ -38,7 +39,7 @@ import scipy.sparse as sp
 
 from smsml.decide import SPAM, Thresholds, decide
 from smsml.features import META_NAMES, sender_id
-from smsml.head import Example, Head, Priors, Weighting, example_weights, personalize
+from smsml.head import Example, Head, Priors, Targets, Weighting, example_weights, personalize
 from smsml.pipeline import (BUNDLE_WORK, WORKERS, config, featurize, load_modern_eval, sender_key, sender_meta,
                             senders_of, work, write_json)
 
@@ -152,6 +153,7 @@ def simulate(args) -> dict:
     (cfg_key, params, user, seed, stream, probes, base, thr) = args
     rng = np.random.default_rng(seed + 7)
     priors = priors_of(params)
+    targets = Targets.of(thr)
     weighting = Weighting(ham=params["ham"])
     mem = Memory(params["tau_spam"], 0.90)
     head, examples = base, []
@@ -187,7 +189,7 @@ def simulate(args) -> dict:
         examples.append(example_of(m, mark, k))
         mem.add(m.idx, m.val, mark, m.sender)
         marks += 1
-        head = personalize(base, examples, example_weights(examples, weighting), priors, tol=1e-6, max_iter=200)
+        head = personalize(base, examples, example_weights(examples, weighting), priors, targets, tol=1e-6, max_iter=200)
     n = len(errs)
     thirds = [float(np.mean(errs[i * n // 3:(i + 1) * n // 3])) for i in range(3)]
     return {"cfg": cfg_key, "user": user, "seed": seed, "cost": int(cost), "marks": marks, "thirds": thirds,
@@ -200,6 +202,7 @@ def missed_campaign(args) -> tuple[int, int, int, int]:
     caught with learning, caught by the base model, marks)."""
     msgs, params, base, thr = args
     priors = priors_of(params)
+    targets = Targets.of(thr)
     weighting = Weighting(ham=params["ham"])
     mem = Memory(params["tau_spam"], 0.90)
     head, examples, marks, later, caught, caught_base = base, [], 0, 0, 0, 0
@@ -216,7 +219,7 @@ def missed_campaign(args) -> tuple[int, int, int, int]:
             examples.append(example_of(m, 1, k))
             mem.add(m.idx, m.val, 1, m.sender)
             marks += 1
-            head = personalize(base, examples, example_weights(examples, weighting), priors, tol=1e-6, max_iter=200)
+            head = personalize(base, examples, example_weights(examples, weighting), priors, targets, tol=1e-6, max_iter=200)
     return later, caught, caught_base, marks
 
 
@@ -225,6 +228,7 @@ def variant_campaign(args) -> tuple[int, int, int]:
     mistake. Returns (variants, right with learning, right with the base model)."""
     msgs, params, base, thr = args
     priors = priors_of(params)
+    targets = Targets.of(thr)
     weighting = Weighting(ham=params["ham"])
     mem = Memory(params["tau_spam"], 0.90)
     head, examples, n, right, right_base = base, [], 0, 0, 0
@@ -240,7 +244,7 @@ def variant_campaign(args) -> tuple[int, int, int]:
         if (label == SPAM) != (m.y == 1):
             examples.append(example_of(m, m.y, k))
             mem.add(m.idx, m.val, m.y, m.sender)
-            head = personalize(base, examples, example_weights(examples, weighting), priors, tol=1e-6, max_iter=200)
+            head = personalize(base, examples, example_weights(examples, weighting), priors, targets, tol=1e-6, max_iter=200)
     return n, right, right_base
 
 

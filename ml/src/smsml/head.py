@@ -1,12 +1,15 @@
 """The linear head (score_v2) and the on-device personalization objective, mirrored by spamcore.
 
-Personalization is MAP logistic regression anchored to the base weights:
-    minimize  Σ_i c_i · logloss(z_i, y_i)  +  ½ Σ_g λ_g ‖w_g − w_base,g‖²
-over the embedding block, the content metadata, the hashed n-gram weights and the sender × content (SND) weights
-that occur in the examples (each sparse block's "active set"). The bias and the sender-type features stay frozen, so
-marks only teach the model about message content, and a sender only through its pairs with the message's words and
-link domains. The problem is strictly convex, so any converged solver (scipy here, a hand-written L-BFGS in Kotlin)
-reaches the same optimum.
+Personalization is MAP logistic regression anchored to the base weights, with each mark measured against the cutoff
+of the tab its label puts the message in:
+    minimize  Σ_i c_i · logloss(z_i − t_i, y_i)  +  ½ Σ_g λ_g ‖w_g − w_base,g‖²
+where t_i is the logit of the Balanced Spam cutoff for a spam mark and of the Possible-spam cutoff for a not-spam mark
+(Targets). A spam mark therefore pushes its message toward a clear Spam score: plain logistic loss is nearly
+satisfied at p = 0.95, which still leaves the message in the Inbox. The parameters are the embedding block, the
+content metadata, the hashed n-gram weights and the sender × content (SND) weights that occur in the examples (each
+sparse block's "active set"). The bias and the sender-type features stay frozen, so marks only teach the model about
+message content, and a sender only through its pairs with the message's words and link domains. The problem is
+strictly convex, so any converged solver (scipy here, a hand-written L-BFGS in Kotlin) reaches the same optimum.
 """
 
 from __future__ import annotations
@@ -17,6 +20,7 @@ import numpy as np
 from scipy.optimize import minimize
 
 from . import bundle
+from .decide import Thresholds
 from .features import N_META, SENDER_SLICE, sparse_cosine
 from .hashing import BUCKETS
 
@@ -94,6 +98,22 @@ def sigmoid(z):
     return 1.0 / (1.0 + np.exp(-z))
 
 
+def logit(p: float) -> float:
+    return float(np.log(p / (1.0 - p)))
+
+
+@dataclass(frozen=True)
+class Targets:
+    """The logit each mark is trained against: the Balanced Spam cutoff's for spam, the Possible-spam cutoff's for not
+    spam."""
+    spam: float
+    ham: float
+
+    @staticmethod
+    def of(thresholds: Thresholds) -> "Targets":
+        return Targets(spam=logit(thresholds.balanced), ham=logit(thresholds.warn))
+
+
 @dataclass(frozen=True)
 class Example:
     emb: np.ndarray | None
@@ -156,7 +176,7 @@ def example_weights(examples: list[Example], w: Weighting) -> np.ndarray:
     return out
 
 
-def personalize(base: Head, examples: list[Example], weights: np.ndarray, priors: Priors,
+def personalize(base: Head, examples: list[Example], weights: np.ndarray, priors: Priors, targets: Targets,
                 tol: float = 1e-10, max_iter: int = 500) -> Head:
     """Exact MAP optimum over the active sets (scipy L-BFGS-B), used as the reference for the Kotlin trainer.
 
@@ -200,10 +220,12 @@ def personalize(base: Head, examples: list[Example], weights: np.ndarray, priors
                  examples[i].snd_val.astype(np.float64)) for i in use]
     y = np.array([examples[i].label for i in use], dtype=np.float64)
     c = np.array([weights[i] for i in use], dtype=np.float64)
+    t = np.where(y == 1.0, targets.spam, targets.ham)
 
     def f(theta: np.ndarray):
         we, wm, wh, ws = theta[:d_e], theta[d_e:o_h], theta[o_h:o_s], theta[o_s:]
-        z = base.bias + rows_e @ we + rows_m @ wm + np.array([wh[p] @ v for p, v in hash_rows]) \
+        # Each logit relative to its mark's target
+        z = base.bias - t + rows_e @ we + rows_m @ wm + np.array([wh[p] @ v for p, v in hash_rows]) \
             + np.array([ws[p] @ v for p, v in snd_rows])
         # logloss = log(1 + e^z) - y z, computed stably
         loss = float(np.sum(c * (np.logaddexp(0.0, z) - y * z)))

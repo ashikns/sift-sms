@@ -50,11 +50,13 @@ message, with the match highlighted. The search stays while you go into a conver
    features and your label), so learning survives deleting the message.
    - Near-duplicates of the marked message follow your label: new ones as soon as they arrive, existing ones with
      the re-check below.
-   - A few seconds later the model retrains on all your marks, anchored to the base model: lightly for word and
-     character n-grams, strongly for each marked message's sender paired with its words and link domains. A sender
-     only ever counts together with a message's wording, so "Not spam" on a bank's card alerts clears that bank's
-     other card alerts (under any route prefix: `AX-ICICIT-S` and `JD-ICICIT-T` are one sender), not its upsells or
-     another sender's similar text.
+   - A few seconds later the model retrains on all your marks, anchored to the base model. Each mark is measured
+     against the cutoff of the tab it puts the message in: a spam mark pushes its message toward a clear Spam score,
+     not just "probably spam" (which would still leave it in the Inbox), and a not-spam mark pushes it below Possible
+     spam. It learns lightly for word and character n-grams, strongly for each marked message's sender paired with its
+     words and link domains. A sender only ever counts together with a message's wording, so "Not spam" on a bank's
+     card alerts clears that bank's other card alerts (under any route prefix: `AX-ICICIT-S` and `JD-ICICIT-T` are one
+     sender), not its upsells or another sender's similar text.
    - Then the open conversation is re-checked with the new model first ("Re-checking now…" shows until it's done),
      then every other message, however old; the progress shows in the notification shade.
    - A message whose label the model changes (in a re-check, a rescan, or after you delete its learning entry)

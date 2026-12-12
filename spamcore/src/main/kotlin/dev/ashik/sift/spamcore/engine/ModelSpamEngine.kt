@@ -30,6 +30,7 @@ import dev.ashik.sift.spamcore.normalize.Normalized
 import dev.ashik.sift.spamcore.train.ExampleWeighting
 import dev.ashik.sift.spamcore.train.MapLogisticTrainer
 import dev.ashik.sift.spamcore.train.PreparedExample
+import dev.ashik.sift.spamcore.train.Targets
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -125,6 +126,7 @@ class ModelSpamEngine(
     private class Loaded(val bundle: ModelBundle, val featurizer: Featurizer, val encoder: TextEncoder?) {
         val full: Thresholds = bundle.config.thresholds.full.toThresholds()
         val fallback: Thresholds = bundle.config.thresholds.fallback.toThresholds()
+        val targets = Targets.of(full)
     }
 
     private class PersonalState(val head: LinearHead, val memory: LabeledMemory, val version: Int, val lastTrainedAt: Long?)
@@ -394,7 +396,7 @@ class ModelSpamEngine(
             base
         } else {
             val weights = ExampleWeighting.weights(list, cfg.weights.toWeighting())
-            trainer.train(base, list, weights, cfg.priors.toPriors()) { !ctx.isActive }.head.also { ctx.ensureActive() }
+            trainer.train(base, list, weights, cfg.priors.toPriors(), l.targets) { !ctx.isActive }.head.also { ctx.ensureActive() }
         }
         val prev = state.get() ?: return
         val version = prev.version + 1

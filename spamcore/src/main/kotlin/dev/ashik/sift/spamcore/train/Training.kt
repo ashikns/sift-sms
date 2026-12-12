@@ -1,5 +1,6 @@
 package dev.ashik.sift.spamcore.train
 
+import dev.ashik.sift.spamcore.combine.Thresholds
 import dev.ashik.sift.spamcore.features.Features
 import dev.ashik.sift.spamcore.features.SparseVector
 import dev.ashik.sift.spamcore.head.LinearHead
@@ -23,6 +24,16 @@ class PreparedExample(
     val sid: String? = null,
     val domains: Set<String> = emptySet(),
 )
+
+/**
+ * The logit each mark is trained against (mirrors ml/src/smsml/head.py Targets): the Balanced Spam cutoff's for spam,
+ * the Possible-spam cutoff's for not spam.
+ */
+data class Targets(val spam: Double, val ham: Double) {
+    companion object {
+        fun of(thresholds: Thresholds) = Targets(spam = LinearHead.logit(thresholds.balanced), ham = LinearHead.logit(thresholds.warn))
+    }
+}
 
 /** Prior strengths per weight block. A block whose prior is ≥ [FROZEN] is pinned at its base weights. */
 data class Priors(val embed: Double = 1.0, val meta: Double = 4.0, val hash: Double = 0.5, val snd: Double = 0.5) {
@@ -74,12 +85,13 @@ object ExampleWeighting {
 
 /**
  * MAP logistic regression anchored to the base head (see ml/src/smsml/head.py personalize):
- *   minimize Σ cᵢ·logloss(zᵢ, yᵢ) + ½ Σ_g λ_g ‖w_g − w_base,g‖²
+ *   minimize Σ cᵢ·logloss(zᵢ − tᵢ, yᵢ) + ½ Σ_g λ_g ‖w_g − w_base,g‖²
  * over the embedding block, the content metadata, the active hashed n-gram weights and the active sender × content
- * (SND) weights. The bias and the sender-type features stay frozen at the base weights, so marks only teach the model
- * about message content (a mark on one short-code promo must not shift every short-code message), and about a sender
- * only together with that message's words and link domains. Solved with L-BFGS (memory 7) and Armijo backtracking, in
- * double precision and deterministic order.
+ * (SND) weights, where tᵢ is the mark's [Targets] logit, so a spam mark pushes its message toward a clear Spam score.
+ * The bias and the sender-type features stay frozen at the base weights, so marks only teach the model about message
+ * content (a mark on one short-code promo must not shift every short-code message), and about a sender only together
+ * with that message's words and link domains. Solved with L-BFGS (memory 7) and Armijo backtracking, in double
+ * precision and deterministic order.
  */
 class MapLogisticTrainer(
     private val memory: Int = 7,
@@ -88,7 +100,14 @@ class MapLogisticTrainer(
 ) {
     data class Result(val head: LinearHead, val iterations: Int, val objective: Double, val gradNorm: Double)
 
-    fun train(base: LinearHead, examples: List<PreparedExample>, weights: DoubleArray, priors: Priors, cancelled: () -> Boolean = { false }): Result {
+    fun train(
+        base: LinearHead,
+        examples: List<PreparedExample>,
+        weights: DoubleArray,
+        priors: Priors,
+        targets: Targets,
+        cancelled: () -> Boolean = { false },
+    ): Result {
         val use = examples.indices.filter { weights[it] > 0.0 }
         if (use.isEmpty()) return Result(base, 0, 0.0, 0.0)
         val active = use.flatMap { examples[it].sparse.indices.asIterable() }.toSortedSet().toIntArray()
@@ -131,7 +150,7 @@ class MapLogisticTrainer(
             val hv = DoubleArray(e.sparse.size) { e.sparse.values[it].toDouble() }
             val sp = IntArray(e.snd.size) { sndPos.getValue(e.snd.indices[it]) }
             val sv = DoubleArray(e.snd.size) { e.snd.values[it].toDouble() }
-            Row(emb, meta, hp, hv, sp, sv, e.label.toDouble(), weights[i])
+            Row(emb, meta, hp, hv, sp, sv, e.label.toDouble(), weights[i], if (e.label == 1) targets.spam else targets.ham)
         }
         val problem = Problem(base.bias, rows, theta0, lambda, frozen, de, dm, sOff)
 
@@ -205,9 +224,10 @@ class MapLogisticTrainer(
         return Result(base.copyWith(wEmbed = wEmbed, wMeta = wMeta, wHash = wHash, wSnd = wSnd), iter, f, infNorm(g))
     }
 
+    /** One example: its features, label [y], weight [c] and target logit [t]. */
     private class Row(
         val emb: DoubleArray?, val meta: DoubleArray, val hp: IntArray, val hv: DoubleArray, val sp: IntArray,
-        val sv: DoubleArray, val y: Double, val c: Double,
+        val sv: DoubleArray, val y: Double, val c: Double, val t: Double,
     )
 
     private class Problem(
@@ -224,7 +244,7 @@ class MapLogisticTrainer(
             }
             val hOff = de + dm
             for (r in rows) {
-                var z = bias
+                var z = bias - r.t // relative to the mark's target
                 if (r.emb != null) for (i in 0 until de) z += theta[i] * r.emb[i]
                 for (j in 0 until dm) z += theta[de + j] * r.meta[j]
                 for (k in r.hp.indices) z += theta[hOff + r.hp[k]] * r.hv[k]
