@@ -34,11 +34,11 @@ message, with the match highlighted. The search stays while you go into a conver
    to a shortener, a risky domain ending, a brand look-alike or the brand's official site; phone numbers, money
    amounts, "reply STOP", OTP codes, capital letters, sender type…). Carrier-vetted short codes count as strong
    evidence of a legitimate sender, and international numbers count against.
-   It also weighs the sender paired with each of the message's words and link domains, so a sender counts only together with what its message says: a bank's card-alert wording can read as legitimate from that bank while the bank's upsells and other senders' look-alikes don't. Every route of an Indian business sender is one sender (`AX-ICICIT-S`, `JD-ICICIT-T` → `ICICIT`).
+   It also weighs the sender paired with each of the message's words and link domains: a bank's card-alert wording can read as legitimate from that bank while the bank's upsells and other senders' look-alikes don't. Once you've marked a sender's messages, the sender itself adds a small, capped weight learned from those marks (see Learn). Every route of an Indian business sender is one sender (`AX-ICICIT-S`, `JD-ICICIT-T` → `ICICIT`).
    An Indian sender ID's category suffix (`-P` promotional, `-S` service, `-T` transactional, `-G` government) adds a small, fixed amount to the score. Many senders don't follow the categories (one bank sends card alerts and its own upsells alike under `-S`), so the suffix can tip a borderline message but can't overturn clear wording, and your marks always win over it.
-4. **Decide**, always per message and from that message's own content. Nothing is decided per sender: the same
-   sender can send a promo you call spam and a passcode you need, and even a contact's message is judged on what it
-   says. In order:
+4. **Decide**, always per message and mainly from that message's own content. Nothing is decided per sender: the
+   same sender can send a promo you call spam and a passcode you need, so its learned weight can only tip a message
+   whose own score is already close to a cutoff, and even a contact's message is judged on what it says. In order:
    1. a message nearly identical to one you've labeled gets your label ("not spam" matches also need the same sender, on any of its routes, or no link domains the labeled message didn't have);
    2. otherwise the model decides, at the sensitivity you chose (Conservative / Balanced / Aggressive).
 
@@ -54,9 +54,14 @@ message, with the match highlighted. The search stays while you go into a conver
      against the cutoff of the tab it puts the message in: a spam mark pushes its message toward a clear Spam score,
      not just "probably spam" (which would still leave it in the Inbox), and a not-spam mark pushes it below Possible
      spam. It learns lightly for word and character n-grams, strongly for each marked message's sender paired with its
-     words and link domains. A sender only ever counts together with a message's wording, so "Not spam" on a bank's
-     card alerts clears that bank's other card alerts (under any route prefix: `AX-ICICIT-S` and `JD-ICICIT-T` are one
-     sender), not its upsells or another sender's similar text.
+     words and link domains, so "Not spam" on a bank's card alerts clears that bank's other card alerts (under any
+     route prefix: `AX-ICICIT-S` and `JD-ICICIT-T` are one sender), not its upsells or another sender's similar text.
+   - The sender itself also learns one weight from your marks on its messages: spam marks raise it, not-spam marks
+     lower it, and it only takes what their wording doesn't already explain. It's capped at ±1.5 on the log-odds scale,
+     because one sender can send both promos and messages you need: a sender you've marked as spam can push a message
+     into Spam only if the message's own score is already about 92% or more, so its alerts and passcodes, which read as
+     legitimate, stay in the Inbox. The Why sheet of a message it helped flag lists "You've marked messages from ICICIL
+     as spam".
    - Then the open conversation is re-checked with the new model first ("Re-checking now…" shows until it's done),
      then every other message, however old; the progress shows in the notification shade.
    - A message whose label the model changes (in a re-check, a rescan, or after you delete its learning entry)
@@ -86,10 +91,13 @@ legitimate messages wrongly moved to Spam.
 The sender ID's category suffix accounts for 10 points of Balanced recall (22 more `-P` promotions caught). It also
 flags one more legitimate message, a dealer's service reminder sent as `-P`; one "Not spam" clears that template.
 
-That's before any marks. Replayed in arrival order through the phone's engine from a fresh install, by a user who
-corrects every mistake, the held-out half takes 49 marks in 8½ months: 8 legitimate messages put in Spam and 41
-promotions left in the inbox the first time a template appears. Errors in the later half drop from 68 without
-learning to 26.
+That's before any marks. Replayed in arrival order from a fresh install (the engine's Python reference,
+`s08_simulate.py --confirm`), by a user who corrects every mistake, the held-out half takes 42 marks in 8½ months:
+8 legitimate messages put in Spam and 34 promotions left in the inbox, about half of them a sender's first promotion.
+Errors in the later half drop from 68 without learning to 22. The sender's own learned weight accounts for 2 of the
+catches (36 promotions are missed without it) and adds the Possible-spam badge to 2 more legitimate messages; for a
+user who only ever marks spam it puts no extra legitimate message in Spam on the held-out half, and one on the older
+half.
 
 **Public data** (test split: 1,387 legit / 3,809 spam from UCI, Mishra, NCSU, IMC'25, the templates and Indian
 datasets):
@@ -117,13 +125,14 @@ Balanced catches 81% of its spam at 0.09% FPR.
   caught, vs 8% without learning.
 - **Legitimate notices it flagged.** After "Not spam", all of that sender's similar notices stay in the inbox, vs
   25%.
-- Errors on repeat campaigns halve. The base model already handles most of these streams, so the total cost
-  (5 × false positives + misses) stays within 2% of not learning, and a user who only ever marks spam sees no extra
-  false positives on held-out legit messages.
+- Errors on repeat campaigns drop to 44% of not learning. The base model already handles most of these streams, so
+  the total cost (5 × false positives + misses) stays within 2% of not learning, and a user who only ever marks spam
+  sees no extra false positives on held-out legit messages.
 
-The settings are the `hash` and `snd` (sender × wording) priors that `ml/scripts/s08_simulate.py` writes to
-`data/work/personalization.json` and `s11_package.py` ships in `model.json`: word and character n-grams retrain
-lightly (`hash` 4), sender × wording strongly (`snd` 0.25).
+The settings are the `hash`, `snd` (sender × wording) and `sender` priors and the sender weight's cap that
+`ml/scripts/s08_simulate.py` writes to `data/work/personalization.json` and `s11_package.py` ships in `model.json`:
+word and character n-grams retrain lightly (`hash` 16), sender × wording strongly (`snd` 0.25), and the sender itself
+moderately, within ±1.5 (`sender` 1, `sender_cap` 1.5).
 
 **On the phone.** The bundle's JVM and on-device parity tests against the Python reference pass.
 
@@ -215,7 +224,9 @@ A separate set of 400 hand-written modern US messages is used for evaluation onl
 
 - Scam "openers" with no link or ask ("Hi, is this Sarah?") read exactly like real first messages. The base model
   lets them through; your marks and the first-contact signal handle them.
-- A new promotion from a sender whose alerts you also get is judged on its wording alone the first time: Balanced
-  leaves about half of first-seen promotions in the inbox. One Spam mark per template teaches it.
-- Not in v1: MMS, search, blocking.
+- A new promotion from a sender whose alerts you also get is judged mostly on its wording the first time: the
+  sender's learned weight is capped so that it can't push the sender's alerts, which also keeps it from pushing a
+  promotion that reads like one. Balanced leaves about half of first-seen promotions in the inbox; one Spam mark per
+  template teaches it.
+- Not in v1: MMS, blocking.
 - Learned data is deliberately excluded from cloud backup. Clearing the app's data resets what it learned.

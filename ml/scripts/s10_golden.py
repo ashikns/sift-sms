@@ -94,7 +94,8 @@ def case(raw: str, sender: str | None, res: Resources, wp: WordPiece, idf: np.nd
 def trainer_fixture(seed: int = 99) -> dict:
     """A compact random problem + the exact MAP optimum, for spamcore's trainer parity test. SND buckets partly share
     indices with the n-gram ones (the two blocks must stay separate), some examples have no sender, each block has its
-    own prior, and spam and ham marks have different nonzero targets."""
+    own prior, spam and ham marks have different nonzero targets, and the learned sender weights cover both bounds of
+    the cap and its inside."""
     from smsml.features import N_META
     from smsml.head import EMBED_DIM, Example, Priors, Targets, Weighting, empty_head, example_weights, personalize
 
@@ -133,22 +134,32 @@ def trainer_fixture(seed: int = 99) -> dict:
             src = examples[int(rng.integers(len(examples)))]
             val = src.val.astype(np.float64) + rng.normal(0, 0.05, src.val.size)
             idx, val = src.idx, (val / np.linalg.norm(val)).astype(np.float32)
-            snd_idx, snd_val = src.snd_idx, src.snd_val
+            snd_idx, snd_val, sid = src.snd_idx, src.snd_val, src.sid
             label = src.label
         else:
             idx, val = rand_sparse()
-            snd_idx, snd_val = (np.zeros(0, np.int32), np.zeros(0, np.float32)) if i % 5 == 2 else rand_snd()
             label = int(rng.integers(2))
+            if i % 5 == 2:
+                snd_idx, snd_val, sid = np.zeros(0, np.int32), np.zeros(0, np.float32), None
+            else:
+                snd_idx, snd_val = rand_snd()
+                # PROMOX only sends spam; the others send both.
+                sid = "PROMOX" if label == 1 and i % 3 == 0 else ("ICICIT", "HDFCBK", "+915550100123")[i % 3]
         emb = None if i % 11 == 5 else rng.normal(0, 1, EMBED_DIM)
         if emb is not None:
             emb = (emb / np.linalg.norm(emb)).astype(np.float32)
         meta = rng.uniform(0, 1, N_META).astype(np.float32)
-        examples.append(Example(emb, meta, idx, val, snd_idx, snd_val, label, key=1000 + i))
+        examples.append(Example(emb, meta, idx, val, snd_idx, snd_val, label, key=1000 + i, sid=sid))
     weighting = Weighting(cluster_cos=0.8)
     weights = example_weights(examples, weighting)
-    priors = Priors(embed=1.0, meta=4.0, hash=0.5, snd=2.0)
+    priors = Priors(embed=1.0, meta=4.0, hash=0.5, snd=2.0, sender=0.5)
+    sender_cap = 0.6
     targets = Targets(spam=1.5, ham=-0.5)
-    out = personalize(head, examples, weights, priors, targets)
+    out = personalize(head, examples, weights, priors, targets, sender_cap)
+    senders = sorted(out.w_sender)
+    cap32 = float(np.float32(sender_cap))
+    assert out.w_sender["PROMOX"] == cap32 and -cap32 in out.w_sender.values(), out.w_sender
+    assert any(abs(v) < cap32 - 0.01 for v in out.w_sender.values()), out.w_sender
     active = np.unique(np.concatenate([e.idx for e in examples]))
     snd_active = np.unique(np.concatenate([e.snd_idx for e in examples]))
     return {
@@ -159,11 +170,13 @@ def trainer_fixture(seed: int = 99) -> dict:
         },
         "weighting": weighting.__dict__,
         "priors": priors.__dict__,
+        "sender_cap": sender_cap,
         "targets": targets.__dict__,
         "examples": [
             {"key": e.key, "label": e.label, "created_at": i,
              "emb": None if e.emb is None else e.emb.tolist(), "meta": e.meta.tolist(),
-             "idx": e.idx.tolist(), "val": e.val.tolist(), "snd_idx": e.snd_idx.tolist(), "snd_val": e.snd_val.tolist()}
+             "idx": e.idx.tolist(), "val": e.val.tolist(), "snd_idx": e.snd_idx.tolist(), "snd_val": e.snd_val.tolist(),
+             "sid": e.sid}
             for i, e in enumerate(examples)
         ],
         "expected": {
@@ -172,6 +185,7 @@ def trainer_fixture(seed: int = 99) -> dict:
             "w_embed": out.w_embed.tolist(), "w_meta": out.w_meta.tolist(),
             "active_idx": active.tolist(), "active_val": out.w_hash[active].tolist(),
             "snd_active_idx": snd_active.tolist(), "snd_active_val": out.w_snd[snd_active].tolist(),
+            "sender_ids": senders, "sender_val": [out.w_sender[s] for s in senders],
         },
     }
 

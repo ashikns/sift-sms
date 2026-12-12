@@ -14,8 +14,8 @@ import org.junit.jupiter.api.Test
 import kotlin.math.sqrt
 
 /**
- * The sender identity (sid), the DLT category, the sender × content (SND) vector and the head's SND term (ml/SPEC.md
- * feat_v3, score_v2).
+ * The sender identity (sid), the DLT category, the sender × content (SND) vector, and the head's SND and sender terms
+ * (ml/SPEC.md feat_v3, score_v3).
  */
 class SenderTest {
     private val normalizer = TextNormalizer(Resources.load { javaClass.classLoader.getResourceAsStream("golden/resources/$it") })
@@ -106,10 +106,23 @@ class SenderTest {
         val emb = FloatArray(LinearHead.EMBED_DIM) { 0.05f }
         val meta = Features.metadata(alert)
         val sparse = Features.sparse(alert, h.idf)
-        assertEquals(h.z(emb, meta, sparse, SparseVector.EMPTY) + term, h.z(emb, meta, sparse, snd), 1e-12)
-        assertEquals(h.zFallback(meta, sparse, SparseVector.EMPTY) + term, h.zFallback(meta, sparse, snd), 1e-12)
+        assertEquals(h.z(emb, meta, sparse, SparseVector.EMPTY, null) + term, h.z(emb, meta, sparse, snd, null), 1e-12)
+        assertEquals(h.zFallback(meta, sparse, SparseVector.EMPTY, null) + term, h.zFallback(meta, sparse, snd, null), 1e-12)
         // The SND weights are a separate block: the same buckets in the n-gram vector don't read them.
-        assertEquals(h.z(emb, meta, SparseVector.EMPTY, SparseVector.EMPTY), h.z(emb, meta, snd, SparseVector.EMPTY), 1e-12)
+        assertEquals(h.z(emb, meta, SparseVector.EMPTY, SparseVector.EMPTY, null), h.z(emb, meta, snd, SparseVector.EMPTY, null), 1e-12)
+    }
+
+    @Test
+    fun `the head adds the sender's learned weight to both logits, unscaled in the fallback`() {
+        val h = head(FloatArray(Features.BUCKETS)).copyWith(wSender = mapOf("ICICIT" to 0.75f))
+        val emb = FloatArray(LinearHead.EMBED_DIM) { 0.05f }
+        val meta = Features.metadata(alert)
+        val sparse = Features.sparse(alert, h.idf)
+        val snd = Features.snd("ICICIT", alert)
+        assertEquals(h.z(emb, meta, sparse, snd, null) + 0.75, h.z(emb, meta, sparse, snd, "ICICIT"), 1e-12)
+        assertEquals(h.zFallback(meta, sparse, snd, null) + 0.75, h.zFallback(meta, sparse, snd, "ICICIT"), 1e-12)
+        // Only that sender: one the user hasn't marked messages from adds nothing.
+        assertEquals(h.z(emb, meta, sparse, snd, null), h.z(emb, meta, sparse, snd, "HDFCBK"), 1e-12)
     }
 
     private fun stringsByIndex(sid: String?): Map<Int, List<String>> {
@@ -130,14 +143,25 @@ class SenderTest {
         for (sid in listOf("ICICIT", "AX|B:C")) { // a key with '|' and ':' still splits at the word's prefix
             val snd = Features.snd(sid, alert)
             val wSnd = toward(snd, mapOf("s:$sid|b:spent using" to 40f, "s:$sid|u:icici.com" to 20f))
-            val cues = head(wSnd).explain(null, meta, SparseVector.EMPTY, snd, stringsByIndex(sid))
+            val cues = head(wSnd).explain(null, meta, SparseVector.EMPTY, snd, sid, stringsByIndex(sid))
             assertEquals(listOf("“spent using” from $sid", "“icici.com” from $sid"), cues.map { it.text })
         }
         // The same buckets in the n-gram vector are word cues, not sender cues.
         val sparse = Features.sparse(alert, FloatArray(Features.BUCKETS) { 1f })
         val h = head(FloatArray(Features.BUCKETS), toward(sparse, mapOf("b:spent using" to 40f)))
-        val cues = h.explain(null, meta, sparse, Features.snd("ICICIT", alert), stringsByIndex("ICICIT"))
+        val cues = h.explain(null, meta, sparse, Features.snd("ICICIT", alert), "ICICIT", stringsByIndex("ICICIT"))
         assertEquals(listOf("Contains “spent using”"), cues.map { it.text })
+    }
+
+    @Test
+    fun `a sender's learned weight toward spam is a cue`() {
+        val meta = FloatArray(Features.N_META)
+        fun cues(weight: Float, sid: String?) = head(FloatArray(Features.BUCKETS)).copyWith(wSender = mapOf("ICICIT" to weight))
+            .explain(null, meta, SparseVector.EMPTY, SparseVector.EMPTY, sid, emptyMap())
+        assertEquals(listOf("You've marked messages from ICICIT as spam"), cues(1.2f, "ICICIT").map { it.text })
+        assertEquals(1.2f, cues(1.2f, "ICICIT").single().weight)
+        // Not when it leans toward not spam, is too small to matter, or belongs to another sender.
+        assertTrue(cues(-1.2f, "ICICIT").isEmpty() && cues(0.1f, "ICICIT").isEmpty() && cues(1.2f, "HDFCBK").isEmpty())
     }
 
     @Test
@@ -149,8 +173,8 @@ class SenderTest {
             idf = FloatArray(Features.BUCKETS) { 1f }, fbBias = 0.0, fbScale = 1.0, wMetaFb = wMeta,
         )
         val promo = Features.metadata(alert, SenderFeatures(dlt = 'P'))
-        val cues = h.explain(null, promo, SparseVector.EMPTY, SparseVector.EMPTY, emptyMap())
+        val cues = h.explain(null, promo, SparseVector.EMPTY, SparseVector.EMPTY, null, emptyMap())
         assertEquals(listOf("Registered as a promotional message (-P)"), cues.map { it.text })
-        assertTrue(h.explain(null, Features.metadata(alert, SenderFeatures(dlt = 'S')), SparseVector.EMPTY, SparseVector.EMPTY, emptyMap()).isEmpty())
+        assertTrue(h.explain(null, Features.metadata(alert, SenderFeatures(dlt = 'S')), SparseVector.EMPTY, SparseVector.EMPTY, null, emptyMap()).isEmpty())
     }
 }

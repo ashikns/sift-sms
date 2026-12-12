@@ -14,6 +14,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonNull
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.contentOrNull
 import kotlinx.serialization.json.double
 import kotlinx.serialization.json.int
 import kotlinx.serialization.json.jsonArray
@@ -66,6 +67,7 @@ class TrainingTest {
             meta = o["meta"]!!.jsonArray.floats(),
             sparse = SparseVector(o["idx"]!!.jsonArray.ints(), o["val"]!!.jsonArray.floats()),
             snd = SparseVector(o["snd_idx"]!!.jsonArray.ints(), o["snd_val"]!!.jsonArray.floats()),
+            sid = o["sid"]!!.jsonPrimitive.contentOrNull,
         )
     }
 
@@ -79,9 +81,11 @@ class TrainingTest {
     private fun priors() = fixture["priors"]!!.jsonObject.let {
         Priors(
             it["embed"]!!.jsonPrimitive.double, it["meta"]!!.jsonPrimitive.double, it["hash"]!!.jsonPrimitive.double,
-            it["snd"]!!.jsonPrimitive.double,
+            it["snd"]!!.jsonPrimitive.double, it["sender"]!!.jsonPrimitive.double,
         )
     }
+
+    private fun cap() = fixture["sender_cap"]!!.jsonPrimitive.double
 
     private fun targets() = fixture["targets"]!!.jsonObject.let {
         Targets(spam = it["spam"]!!.jsonPrimitive.double, ham = it["ham"]!!.jsonPrimitive.double)
@@ -99,7 +103,7 @@ class TrainingTest {
         val head = baseHead()
         val ex = examples()
         assertTrue(ex.count { it.snd.size > 0 } > 40 && ex.any { it.snd.size == 0 })
-        val worst = ex.indices.maxOf { abs(head.z(ex[it].embedding, ex[it].meta, ex[it].sparse, ex[it].snd) - expected[it]) }
+        val worst = ex.indices.maxOf { abs(head.z(ex[it].embedding, ex[it].meta, ex[it].sparse, ex[it].snd, ex[it].sid) - expected[it]) }
         assertTrue(worst < 1e-9, "max |z_kotlin - z_python| = $worst")
     }
 
@@ -108,7 +112,7 @@ class TrainingTest {
         val exp = fixture["expected"]!!.jsonObject
         val ex = examples()
         val weights = ExampleWeighting.weights(ex, weighting())
-        val result = MapLogisticTrainer().train(baseHead(), ex, weights, priors(), targets())
+        val result = MapLogisticTrainer().train(baseHead(), ex, weights, priors(), targets(), cap())
         assertTrue(result.gradNorm < 1e-6, "gradient at optimum ${result.gradNorm} after ${result.iterations} iterations")
         val worst = maxOf(
             maxDiff(exp["w_embed"]!!.jsonArray.floats(), result.head.wEmbed),
@@ -121,27 +125,35 @@ class TrainingTest {
             },
         )
         assertTrue(worst < 1e-4, "max |w_kotlin - w_python| = $worst")
+        // The sender weights, with some at each end of the cap.
+        val ids = exp["sender_ids"]!!.jsonArray.map { it.jsonPrimitive.content }
+        assertEquals(ids.toSet(), result.head.wSender.keys)
+        val senderDiff = maxDiff(exp["sender_val"]!!.jsonArray.floats(), FloatArray(ids.size) { result.head.wSender.getValue(ids[it]) })
+        assertTrue(senderDiff < 1e-4, "max |w_sender kotlin - python| = $senderDiff")
+        val cap = cap().toFloat()
+        assertTrue(result.head.wSender.values.any { it == cap } && result.head.wSender.values.any { it == -cap })
     }
 
     @Test
     fun `sender-type weights never move`() {
         val base = baseHead()
         val ex = examples()
-        val r = MapLogisticTrainer().train(base, ex, ExampleWeighting.weights(ex, weighting()), priors(), targets())
+        val r = MapLogisticTrainer().train(base, ex, ExampleWeighting.weights(ex, weighting()), priors(), targets(), cap())
         for (j in Features.SENDER_RANGE) assertEquals(base.wMeta[j], r.head.wMeta[j], "sender weight ${Features.META_NAMES[j]}")
     }
 
     @Test
     fun `no examples returns the base head and frozen priors pin every block`() {
         val base = baseHead()
-        assertTrue(MapLogisticTrainer().train(base, emptyList(), DoubleArray(0), Priors(), targets()).head === base)
+        assertTrue(MapLogisticTrainer().train(base, emptyList(), DoubleArray(0), Priors(), targets(), cap()).head === base)
         val ex = examples()
-        val frozen = Priors(Priors.FROZEN, Priors.FROZEN, Priors.FROZEN, Priors.FROZEN)
-        val r = MapLogisticTrainer().train(base, ex, ExampleWeighting.weights(ex, weighting()), frozen, targets()).head
+        val frozen = Priors(Priors.FROZEN, Priors.FROZEN, Priors.FROZEN, Priors.FROZEN, Priors.FROZEN)
+        val r = MapLogisticTrainer().train(base, ex, ExampleWeighting.weights(ex, weighting()), frozen, targets(), cap()).head
         assertArrayEquals(base.wEmbed, r.wEmbed)
         assertArrayEquals(base.wMeta, r.wMeta)
         assertArrayEquals(base.wHash, r.wHash)
         assertArrayEquals(base.wSnd, r.wSnd)
+        assertTrue(r.wSender.isEmpty())
     }
 
     @Test
@@ -149,14 +161,14 @@ class TrainingTest {
         val base = baseHead()
         val ex = examples()
         val w = ExampleWeighting.weights(ex, weighting())
-        val learned = MapLogisticTrainer().train(base, ex, w, priors(), targets()).head
+        val learned = MapLogisticTrainer().train(base, ex, w, priors(), targets(), cap()).head
         val sndActive = ex.flatMap { it.snd.indices.asIterable() }.toSet()
         val moved = (0 until Features.BUCKETS).filter { learned.wSnd[it] != base.wSnd[it] }
         assertTrue(moved.isNotEmpty() && sndActive.containsAll(moved), "moved ${moved.size} SND weights")
         val withoutSenders = ex.filter { it.snd.size == 0 }
-        val none = MapLogisticTrainer().train(base, withoutSenders, DoubleArray(withoutSenders.size) { 1.0 }, priors(), targets()).head
+        val none = MapLogisticTrainer().train(base, withoutSenders, DoubleArray(withoutSenders.size) { 1.0 }, priors(), targets(), cap()).head
         assertTrue(none.wSnd === base.wSnd)
-        val pinned = MapLogisticTrainer().train(base, ex, w, priors().copy(snd = Priors.FROZEN), targets()).head
+        val pinned = MapLogisticTrainer().train(base, ex, w, priors().copy(snd = Priors.FROZEN), targets(), cap()).head
         assertArrayEquals(base.wSnd, pinned.wSnd)
         assertTrue((0 until Features.BUCKETS).any { pinned.wHash[it] != base.wHash[it] })
     }
@@ -166,13 +178,13 @@ class TrainingTest {
         val base = baseHead()
         val ex = examples()
         val w = ExampleWeighting.weights(ex, weighting())
-        val a = MapLogisticTrainer().train(base, ex, w, priors(), targets()).head
-        val b = MapLogisticTrainer().train(base, ex, w, priors(), targets()).head
+        val a = MapLogisticTrainer().train(base, ex, w, priors(), targets(), cap()).head
+        val b = MapLogisticTrainer().train(base, ex, w, priors(), targets(), cap()).head
         assertArrayEquals(a.wEmbed, b.wEmbed)
         assertArrayEquals(a.wHash, b.wHash)
         // On average the personalized model agrees more with the labels than the base model does.
         fun agreement(h: LinearHead) = ex.sumOf { e ->
-            val p = LinearHead.sigmoid(h.z(e.embedding, e.meta, e.sparse, e.snd))
+            val p = LinearHead.sigmoid(h.z(e.embedding, e.meta, e.sparse, e.snd, e.sid))
             if (e.label == 1) p else 1 - p
         }
         assertTrue(agreement(a) > agreement(base))
@@ -191,11 +203,54 @@ class TrainingTest {
         val bucket = SparseVector(intArrayOf(42), floatArrayOf(1f))
         val spam = PreparedExample(1, 1, 0, null, FloatArray(Features.N_META), bucket, bucket)
         val priors = Priors(embed = Priors.FROZEN, meta = Priors.FROZEN, hash = 0.5, snd = 0.5)
-        fun z(targets: Targets) = MapLogisticTrainer().train(base, listOf(spam), doubleArrayOf(1.0), priors, targets).head
-            .z(null, spam.meta, spam.sparse, spam.snd)
+        fun z(targets: Targets) = MapLogisticTrainer().train(base, listOf(spam), doubleArrayOf(1.0), priors, targets, 1.5).head
+            .z(null, spam.meta, spam.sparse, spam.snd, null)
         val plain = z(Targets(spam = 0.0, ham = 0.0))
         val cutoff = z(Targets(spam = 4.0, ham = 0.0))
         assertTrue(plain < 4.0 && cutoff > 4.0, "z with target 0: $plain, with target 4: $cutoff")
+    }
+
+    private fun neutralHead(bias: Double) = LinearHead(
+        bias = bias, wEmbed = FloatArray(LinearHead.EMBED_DIM), muEmbed = FloatArray(LinearHead.EMBED_DIM),
+        wMeta = FloatArray(Features.N_META), muMeta = FloatArray(Features.N_META), wHash = FloatArray(Features.BUCKETS),
+        wSnd = FloatArray(Features.BUCKETS), idf = FloatArray(Features.BUCKETS) { 1f }, fbBias = 0.0, fbScale = 1.0,
+        wMetaFb = FloatArray(Features.N_META),
+    )
+
+    /** A mark with one n-gram of its own and no sender × content pairs. */
+    private fun mark(key: Long, label: Int, sid: String?) = PreparedExample(
+        key, label, key, null, FloatArray(Features.N_META), SparseVector(intArrayOf(100 + key.toInt()), floatArrayOf(1f)),
+        SparseVector.EMPTY, sid,
+    )
+
+    @Test
+    fun `a sender's weight stops at the cap however many spam marks it has`() {
+        val priors = Priors(embed = Priors.FROZEN, meta = Priors.FROZEN, hash = 1.0, snd = 0.25, sender = 0.1)
+        val marks = (0L until 30L).map { mark(it, 1, "PROMOX") }
+        val r = MapLogisticTrainer().train(neutralHead(-3.0), marks, DoubleArray(marks.size) { 1.0 }, priors, Targets(4.0, 0.0), 1.5)
+        assertEquals(1.5f, r.head.wSender.getValue("PROMOX"))
+        assertTrue(r.gradNorm < 1e-6, "gradient at optimum ${r.gradNorm}")
+        // The wording takes what the capped sender can't: every mark's own n-gram still moves toward spam.
+        assertTrue(marks.all { r.head.wHash[it.sparse.indices[0]] > 0f })
+        val free = MapLogisticTrainer().train(neutralHead(-3.0), marks, DoubleArray(marks.size) { 1.0 }, priors, Targets(4.0, 0.0), 100.0)
+        assertTrue(free.head.wSender.getValue("PROMOX") > 2f, "uncapped: ${free.head.wSender}")
+    }
+
+    @Test
+    fun `each sender learns one weight from its own marks, in both directions`() {
+        val priors = Priors(embed = Priors.FROZEN, meta = Priors.FROZEN, hash = 1.0, snd = 0.25, sender = 8.0)
+        fun train(marks: List<PreparedExample>) =
+            MapLogisticTrainer().train(neutralHead(0.0), marks, DoubleArray(marks.size) { 1.0 }, priors, Targets(4.0, 0.0), 1.5).head
+        val marks = listOf(mark(1, 1, "PROMOX"), mark(2, 1, "PROMOX"), mark(3, 0, "BANKX"), mark(4, 1, null))
+        val head = train(marks)
+        assertEquals(setOf("PROMOX", "BANKX"), head.wSender.keys) // a mark without a sender adds none
+        assertTrue(head.wSender.getValue("PROMOX") in 0f..1.5f && head.wSender.getValue("BANKX") in -1.5f..0f, "${head.wSender}")
+        // A not-spam mark on another of its messages pulls the sender's weight back.
+        assertTrue(train(marks + mark(5, 0, "PROMOX")).wSender.getValue("PROMOX") < head.wSender.getValue("PROMOX"))
+        // A frozen sender prior learns no sender weights.
+        val none = MapLogisticTrainer().train(neutralHead(0.0), marks, DoubleArray(marks.size) { 1.0 },
+            priors.copy(sender = Priors.FROZEN), Targets(4.0, 0.0), 1.5).head
+        assertTrue(none.wSender.isEmpty())
     }
 
     @Test
@@ -220,14 +275,17 @@ class TrainingTest {
             val grams = sparse(c.grams.filter { rnd.nextFloat() < 0.8f } + (0 until 20).map { rnd.nextInt(Features.BUCKETS) })
             val snd = sparse(c.sender.filter { rnd.nextFloat() < 0.8f })
             val emb = FloatArray(LinearHead.EMBED_DIM) { c.center[it] + (rnd.nextFloat() - 0.5f) * 0.2f }
-            PreparedExample(i.toLong(), if (c.spam) 1 else 0, i.toLong(), emb, FloatArray(Features.N_META) { rnd.nextFloat() }, grams, snd)
+            PreparedExample(i.toLong(), if (c.spam) 1 else 0, i.toLong(), emb, FloatArray(Features.N_META) { rnd.nextFloat() }, grams, snd,
+                sid = "S${campaigns.indexOf(c)}")
         }
         val w = DoubleArray(ex.size) { 1.0 }
-        MapLogisticTrainer(maxIterations = 5).train(base, ex.take(200), w, Priors(), targets()) // JIT warm-up
+        MapLogisticTrainer(maxIterations = 5).train(base, ex.take(200), w, Priors(), targets(), cap()) // JIT warm-up
         val t0 = System.nanoTime()
-        val r = MapLogisticTrainer().train(base, ex, w, Priors(), targets())
+        // A cap some campaigns' senders reach, so the timing includes the active set's extra rounds.
+        val r = MapLogisticTrainer().train(base, ex, w, Priors(), targets(), 0.3)
         val ms = (System.nanoTime() - t0) / 1e6
         assertTrue(ms < 1000, "took $ms ms (${r.iterations} iterations)")
+        assertTrue(r.head.wSender.values.any { abs(it) == 0.3f }, "no sender reached the cap: ${r.head.wSender}")
     }
 
     @Test

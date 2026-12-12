@@ -1,4 +1,5 @@
-"""s06: train the base head (score_v2) from int8 embeddings + hashed n-grams + sender × content pairs + metadata.
+"""s06: train the base head (score_v3's base blocks) from int8 embeddings + hashed n-grams + sender × content pairs
++ metadata. Sender weights are personal: only on-device learning sets them.
 
     uv run python -I scripts/s06_heads.py
 

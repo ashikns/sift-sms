@@ -15,6 +15,9 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
+import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.builtins.serializer
+import kotlinx.serialization.json.Json
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertArrayEquals
 import org.junit.jupiter.api.Assertions.assertEquals
@@ -63,7 +66,7 @@ class EngineTest {
     }
 
     private fun writeBundle(dir: File, version: String = "test-1", encoderBytes: ByteArray = ByteArray(8), tauHam: Double = 0.9,
-                            dltWeights: Map<Char, Float> = emptyMap()): File {
+                            dltWeights: Map<Char, Float> = emptyMap(), senderPrior: Double = 1.0): File {
         dir.mkdirs()
         val cl = javaClass.classLoader
         File(dir, "resources").mkdirs()
@@ -104,7 +107,8 @@ class EngineTest {
              "head":{"file":"head_base.bin","sha256":"${ModelBundle.sha256(headBytes)}"},
              "thresholds":{"full":{"conservative":0.97,"balanced":0.9,"aggressive":0.7,"warn":0.5},
                            "fallback":{"conservative":0.97,"balanced":0.9,"aggressive":0.7,"warn":0.5}},
-             "personalization":{"priors":{"embed":1.0,"meta":4.0,"hash":0.5,"snd":0.1},
+             "personalization":{"priors":{"embed":1.0,"meta":4.0,"hash":0.5,"snd":0.1,"sender":$senderPrior},
+                "sender_cap":1.5,
                 "weights":{"spam":1.0,"ham":1.0,"cluster_cap":2.0,"cluster_cos":0.8},
                 "debounce_ms":10},
              "knn":{"tau_spam":0.8,"tau_ham":$tauHam}}
@@ -125,6 +129,15 @@ class EngineTest {
         TrainingExample(id, body, SenderKind.PHONE, false, false, label, createdAt = createdAt, embedding = null, senderKey = senderKey)
 
     private fun dlt(key: String) = SenderInfo(key, SenderKind.ALPHANUMERIC)
+
+    private fun logit(p: Float) = ln(p.toDouble() / (1 - p))
+
+    /** The learned sender weights the engine saved with its personalized model. */
+    private fun savedSenderWeights(): Map<String, Float> {
+        val blocks = HeadCodec.decode(File(tmp, "state/personal_head.spmh").readBytes())
+        val ids = Json.decodeFromString(ListSerializer(String.serializer()), (blocks["sender_ids"] as HeadCodec.Block.U8).data.decodeToString())
+        return ids.zip((blocks["sender_val"] as HeadCodec.Block.F32).data.asList()).toMap()
+    }
 
     @Test
     fun `classifies with rules model and fails open`() = runBlocking {
@@ -267,9 +280,11 @@ class EngineTest {
     }
 
     @Test
-    fun `model json carries the sender prior and the feature version`() {
+    fun `model json carries the sender priors, the sender cap and the feature version`() {
         val bundle = ModelBundle.load(DirectoryBundleSource(writeBundle(File(tmp, "bundle"))))
         assertEquals(0.1, bundle.config.personalization.priors.toPriors().snd)
+        assertEquals(1.0, bundle.config.personalization.priors.toPriors().sender)
+        assertEquals(1.5, bundle.config.personalization.senderCap)
         val other = writeBundle(File(tmp, "other"))
         File(other, "model.json").writeText(File(other, "model.json").readText().replace(Features.VERSION, "feat_other"))
         assertThrows(ModelBundle.Companion.BundleException::class.java) { ModelBundle.load(DirectoryBundleSource(other)) }
@@ -314,7 +329,6 @@ class EngineTest {
     @Test
     fun `the DLT category adds its fixed weight without deciding, and a mark overrides it`() = runBlocking {
         val e = engine(bundleDir = writeBundle(File(tmp, "bundle"), dltWeights = mapOf('P' to 1.5f, 'T' to -1.5f)))
-        fun logit(p: Float) = ln(p.toDouble() / (1 - p))
         val notice = "Your order of 2 items has shipped and arrives on Friday"
         val plain = e.classify(input(notice, dlt("AX-SHOPXY")), DecisionPolicy()).verdict
         val promo = e.classify(input(notice, dlt("AX-SHOPXY-P")), DecisionPolicy()).verdict
@@ -332,7 +346,7 @@ class EngineTest {
     }
 
     @Test
-    fun `marks teach the sender's wording, not the sender and not other senders`() = runBlocking {
+    fun `marks teach the sender's wording, and the sender itself only within its cap`() = runBlocking {
         val store = MemoryStore()
         val e = engine(store)
         val related = "ICICI Bank: claim the gift card reward credited to your card XX9876 this week"
@@ -345,11 +359,14 @@ class EngineTest {
         assertEquals(Reason.MODEL, sameSender.reason)
         assertTrue(sameSender.probability < otherSender.probability && otherSender.probability < before,
             "before=$before same sender=${sameSender.probability} other sender=${otherSender.probability}")
-        // The same sender's unrelated wording is unaffected by its sender weights.
+        // The sender's own weight moves its unrelated wording too, by exactly that weight (toward not spam here, and
+        // never past the cap), while another sender's stays where the wording puts it.
+        val weight = savedSenderWeights().getValue("ICICIT")
+        assertTrue(weight < 0f && weight >= -1.5f, "ICICIT weight $weight")
         val unrelated = "Urgent: unpaid toll, pay now"
         val a = e.classify(input(unrelated, dlt("AX-ICICIT-S")), DecisionPolicy()).verdict.probability
         val b = e.classify(input(unrelated, dlt("AX-HDFCBK-S")), DecisionPolicy()).verdict.probability
-        assertEquals(b, a, 1e-6f)
+        assertEquals(weight.toDouble(), logit(a) - logit(b), 1e-4)
 
         // The sender weights are saved with the personalized model and come back after a restart.
         val blocks = HeadCodec.decode(File(tmp, "state/personal_head.spmh").readBytes())
@@ -361,6 +378,32 @@ class EngineTest {
         restarted.awaitIdle()
         assertEquals(1, restarted.info.value.modelVersion)
         assertEquals(sameSender.probability, restarted.classify(input(related, dlt("JD-ICICIT-T")), DecisionPolicy()).verdict.probability)
+        assertEquals(a, restarted.classify(input(unrelated, dlt("AX-ICICIT-S")), DecisionPolicy()).verdict.probability)
+    }
+
+    @Test
+    fun `a sender's weight tips its borderline messages but stops at the cap`() = runBlocking {
+        // A weak sender prior: a few spam marks are enough to take the promo sender's weight to the cap.
+        val e = engine(bundleDir = writeBundle(File(tmp, "bundle"), senderPrior = 0.01))
+        val shop = dlt("AX-SHOPXY-P")
+        val borderline = "Your gift card is ready"
+        assertEquals(SpamLabel.SUSPICIOUS, e.classify(input(borderline, shop), DecisionPolicy()).verdict.label)
+        e.learn(listOf(
+            example(91, "Big weekend sale on shoes, 40% off", UserLabel.SPAM, senderKey = "AX-SHOPXY-P"),
+            example(92, "New arrivals in kitchenware, visit our store", UserLabel.SPAM, senderKey = "AX-SHOPXY-P"),
+            example(93, "Members save more on electronics this month", UserLabel.SPAM, senderKey = "JD-SHOPXY-S"),
+        ))
+        e.awaitIdle()
+        assertEquals(1.5f, savedSenderWeights().getValue("SHOPXY"))
+        val tipped = e.classify(input(borderline, shop), DecisionPolicy()).verdict
+        assertEquals(SpamLabel.SPAM, tipped.label)
+        assertTrue("You've marked messages from SHOPXY as spam" in tipped.cues.map { it.text }, "cues ${tipped.cues}")
+        val elsewhere = e.classify(input(borderline, dlt("AX-OTHERS-P")), DecisionPolicy()).verdict
+        assertEquals(SpamLabel.SUSPICIOUS, elsewhere.label)
+        assertEquals(1.5, logit(tipped.probability) - logit(elsewhere.probability), 1e-3)
+        // The sender can add no more than the cap, so its plain notices and passcodes stay legitimate.
+        assertEquals(SpamLabel.HAM, e.classify(input("Your order of 2 items has shipped and arrives Friday", shop), DecisionPolicy()).verdict.label)
+        assertEquals(SpamLabel.HAM, e.classify(input("Your SHOPXY sign-in code is 482913. Don't share it.", shop), DecisionPolicy()).verdict.label)
     }
 
     @Test

@@ -69,9 +69,9 @@ class GoldenBundleTest {
             worstEmb = maxOf(worstEmb, pyEmb.indices.maxOf { abs(pyEmb[it] - ktEmb[it]).toDouble() })
             // Head math with Python's embedding isolates the head from encoder numerics.
             val zPy = c["z"]!!.jsonPrimitive.double
-            worstZ = maxOf(worstZ, abs(head.z(pyEmb, meta, sparse, snd) - zPy))
-            if (abs(head.zFallback(meta, sparse, snd) - c["z_fb"]!!.jsonPrimitive.double) > 1e-5) failures += "case $i z_fb"
-            worstP = maxOf(worstP, abs(LinearHead.sigmoid(head.z(ktEmb, meta, sparse, snd)) - c["p"]!!.jsonPrimitive.double))
+            worstZ = maxOf(worstZ, abs(head.z(pyEmb, meta, sparse, snd, sid) - zPy))
+            if (abs(head.zFallback(meta, sparse, snd, sid) - c["z_fb"]!!.jsonPrimitive.double) > 1e-5) failures += "case $i z_fb"
+            worstP = maxOf(worstP, abs(LinearHead.sigmoid(head.z(ktEmb, meta, sparse, snd, sid)) - c["p"]!!.jsonPrimitive.double))
         }
         encoder.close()
         println("bundle parity over ${cases.size} cases: max|emb|=$worstEmb max|z|=$worstZ max|p|=$worstP")

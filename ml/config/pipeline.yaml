@@ -55,6 +55,12 @@ personalization:
   # loss; hash prior 16 keeps that push off borderline legit messages that merely share common words (with hash 4 a
   # diligent user got 1.6 more false positives per stream). s08 --confirm: resent scams 76% caught, similar legit kept
   # 100%, no drift.
-  priors: {hash: 16.0, snd: 0.25}
+  # The sender itself also learns one weight from its marks (prior `sender`), bounded by ±sender_cap: one sender can
+  # send both promos and messages the user needs (the user's bank sends its card alerts and its upsells), so the
+  # sender can only tip a message whose own score is close to a cutoff. The user chose this gentle setting after a
+  # replay of their inbox (s08 --confirm): a stronger one (prior 0.25, cap 2) caught a few more promos but put more
+  # legit messages in Spam and badged ~20 more as Possible spam.
+  priors: {hash: 16.0, snd: 0.25, sender: 1.0}
+  sender_cap: 1.5
   weights: {spam: 1.0, ham: 1.0, cluster_cap: 2.0, cluster_cos: 0.8}
   debounce_ms: 3000

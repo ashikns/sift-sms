@@ -8,9 +8,10 @@ import kotlin.math.exp
 import kotlin.math.ln
 
 /**
- * score_v2 (ml/SPEC.md); mirrors ml/src/smsml/head.py. Immutable: personalization produces a new instance that
+ * score_v3 (ml/SPEC.md); mirrors ml/src/smsml/head.py. Immutable: personalization produces a new instance that
  * shares the (large) arrays it didn't change. [wHash] weighs the n-gram vector, [wSnd] the sender × content (SND)
- * vector: the same bucket index means a different weight in each.
+ * vector: the same bucket index means a different weight in each. [wSender] holds the learned weight of each sender
+ * identity (ml/SPEC.md sid) the user has marked messages from; the base head has none.
  */
 class LinearHead(
     val bias: Double,
@@ -24,6 +25,7 @@ class LinearHead(
     val fbBias: Double,
     val fbScale: Double,
     val wMetaFb: FloatArray,
+    val wSender: Map<String, Float> = emptyMap(),
 ) {
     init {
         require(wEmbed.size == EMBED_DIM && muEmbed.size == EMBED_DIM) { "embedding block size" }
@@ -33,37 +35,47 @@ class LinearHead(
         }
     }
 
-    /** Logit with the embedding (accumulated in double, SPEC order). A null embedding contributes 0. */
-    fun z(embedding: FloatArray?, meta: FloatArray, sparse: SparseVector, snd: SparseVector): Double {
+    /**
+     * Logit with the embedding (accumulated in double, SPEC order) for a message from the sender [sid]. A null
+     * embedding contributes 0.
+     */
+    fun z(embedding: FloatArray?, meta: FloatArray, sparse: SparseVector, snd: SparseVector, sid: String?): Double {
         var z = bias
         if (embedding != null) for (i in 0 until EMBED_DIM) z += wEmbed[i].toDouble() * (embedding[i].toDouble() - muEmbed[i])
         for (j in 0 until Features.N_META) z += wMeta[j].toDouble() * (meta[j].toDouble() - muMeta[j])
         for (k in 0 until sparse.size) z += wHash[sparse.indices[k]].toDouble() * sparse.values[k]
         for (k in 0 until snd.size) z += wSnd[snd.indices[k]].toDouble() * snd.values[k]
-        return z
+        return z + senderTerm(sid)
     }
 
-    /** Lexical-only fallback logit, used when the encoder is unavailable. The SND term is the full head's, unscaled. */
-    fun zFallback(meta: FloatArray, sparse: SparseVector, snd: SparseVector): Double {
+    /**
+     * Lexical-only fallback logit, used when the encoder is unavailable. The SND and sender terms are the full head's,
+     * unscaled.
+     */
+    fun zFallback(meta: FloatArray, sparse: SparseVector, snd: SparseVector, sid: String?): Double {
         var h = 0.0
         for (k in 0 until sparse.size) h += wHash[sparse.indices[k]].toDouble() * sparse.values[k]
         var z = fbBias + fbScale * h
         for (j in 0 until Features.N_META) z += wMetaFb[j].toDouble() * (meta[j].toDouble() - muMeta[j])
         for (k in 0 until snd.size) z += wSnd[snd.indices[k]].toDouble() * snd.values[k]
-        return z
+        return z + senderTerm(sid)
     }
+
+    /** The learned weight of the sender [sid]: 0 without a sid, or for a sender the user hasn't marked messages from. */
+    fun senderTerm(sid: String?): Double = sid?.let { wSender[it] }?.toDouble() ?: 0.0
 
     /**
      * The largest positive contributions behind a score, as readable cues: metadata features by name, the
-     * embedding block as a whole ("wording"), and the strongest n-gram words and sender × content pairs ("“limit”
-     * from ICICIT"). [featureStrings] maps bucket index to the feature strings of both sparse vectors that hashed
-     * there.
+     * embedding block as a whole ("wording"), the sender's learned weight, and the strongest n-gram words and
+     * sender × content pairs ("“limit” from ICICIT"). [featureStrings] maps bucket index to the feature strings of
+     * both sparse vectors that hashed there.
      */
     fun explain(
         embedding: FloatArray?,
         meta: FloatArray,
         sparse: SparseVector,
         snd: SparseVector,
+        sid: String?,
         featureStrings: Map<Int, List<String>>,
         limit: Int = 4,
     ): List<Cue> {
@@ -78,6 +90,9 @@ class LinearHead(
             for (i in 0 until EMBED_DIM) c += wEmbed[i].toDouble() * (embedding[i].toDouble() - muEmbed[i])
             if (c > 0.5) cues += Cue("Wording resembles known spam", c.toFloat())
         }
+        // Positive only after spam marks on this sender's messages: it starts at 0 and moves with no other marks.
+        val sender = senderTerm(sid)
+        if (sender > 0.25) cues += Cue("You've marked messages from $sid as spam", sender.toFloat())
         val words = ArrayList<Pair<String, Double>>()
         for (k in 0 until sparse.size) {
             val c = wHash[sparse.indices[k]].toDouble() * sparse.values[k]
@@ -103,8 +118,10 @@ class LinearHead(
         wMeta: FloatArray = this.wMeta,
         wHash: FloatArray = this.wHash,
         wSnd: FloatArray = this.wSnd,
-    ) = LinearHead(bias, wEmbed, muEmbed, wMeta, muMeta, wHash, wSnd, idf, fbBias, fbScale, wMetaFb)
+        wSender: Map<String, Float> = this.wSender,
+    ) = LinearHead(bias, wEmbed, muEmbed, wMeta, muMeta, wHash, wSnd, idf, fbBias, fbScale, wMetaFb, wSender)
 
+    /** The base head's blocks (score_v3 without the sender weights, which only a personalized head has). */
     fun toBlocks(): LinkedHashMap<String, Block> = linkedMapOf(
         "bias" to Block.F64(doubleArrayOf(bias)),
         "w_embed" to Block.F32(wEmbed),
@@ -117,7 +134,7 @@ class LinearHead(
         "fb_bias" to Block.F64(doubleArrayOf(fbBias)),
         "fb_scale" to Block.F64(doubleArrayOf(fbScale)),
         "w_meta_fb" to Block.F32(wMetaFb),
-    )
+    ).also { require(wSender.isEmpty()) { "a base head has no sender weights" } }
 
     companion object {
         const val EMBED_DIM = 384

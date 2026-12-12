@@ -2,9 +2,9 @@
 
     uv run python -I scripts/s11_package.py
 
-Copies encoder.int8.ort, head_base.bin (score_v2 blocks, including w_snd), vocab.txt and resources/*, and writes
-model.json with SHA-256s for every file and the personalization priors s08 chose (embed, meta, hash, snd). The engine
-(spamcore ModelBundle.load) verifies them at load time.
+Copies encoder.int8.ort, head_base.bin (score_v3's base blocks, including w_snd), vocab.txt and resources/*, and
+writes model.json with SHA-256s for every file and the personalization settings s08 chose (the embed, meta, hash, snd
+and sender priors, and the sender weight's cap). The engine (spamcore ModelBundle.load) verifies them at load time.
 """
 
 from __future__ import annotations
@@ -30,7 +30,7 @@ def main() -> int:
     pers = json.loads(work("personalization.json").read_text())
     metrics_path = work("metrics.json")
     metrics = json.loads(metrics_path.read_text()) if metrics_path.exists() else {}
-    Head.load(BUNDLE_WORK / "head_base.bin")  # fails unless the head has every score_v2 block
+    Head.load(BUNDLE_WORK / "head_base.bin")  # fails unless the head has every base block
 
     if APP_BUNDLE.exists():
         shutil.rmtree(APP_BUNDLE)
@@ -46,7 +46,8 @@ def main() -> int:
     head_sha = sha256_file(APP_BUNDLE / "head_base.bin")
     now = dt.datetime.now(dt.timezone.utc)
     personalization = {
-        "priors": {k: best[k] for k in ("embed", "meta", "hash", "snd")},
+        "priors": {k: best[k] for k in ("embed", "meta", "hash", "snd", "sender")},
+        "sender_cap": best["sender_cap"],
         "weights": {**pc["weights"], "ham": best["ham"]},
         "debounce_ms": pc["debounce_ms"],
     }

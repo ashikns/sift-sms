@@ -5,8 +5,9 @@
 Writes data/work/metrics.json. Every score is the full logit, including the sender × content (SND) term for messages
 with a sender. The inbox_eval split (the user's own messages held out from everything else) and the modern set are
 scored with the sender features the phone computes (pipeline.sender_meta), the DLT category suffix included; for
-inbox_eval it also reports each category's results without and with the suffix weights. Those numbers stay in
-metrics.json (s11 doesn't ship them). Gates:
+inbox_eval it also reports each category's results without and with the suffix weights, and s08's replays of the
+user's inbox with and without the learned sender weight (inbox_replay). Those numbers stay in metrics.json (s11
+doesn't ship them). Gates:
   test        PR-AUC ≥ 0.99; Balanced FPR ≤ 0.5% (cluster-bootstrap 95% upper bound ≤ 1.0%), recall ≥ 95%
   future      recall ≥ 90% at Balanced (campaigns that first appeared after the training cutoff)
   inbox       ROC-AUC ≥ 0.98 and PR-AUC ≥ 0.85; Balanced FPR ≤ 1.5%
@@ -17,7 +18,9 @@ metrics.json (s11 doesn't ship them). Gates:
   learning    (the user's marks are the only signal; operating point = "light retraining", chosen by the user)
               corrections carry over to repeats (missed-scam variants caught ≥ 60% and ≥ 3x the base model; flagged
               legit variants kept ≥ 70%); cost (5·FP + FN) not worse than no learning (diligent ≤ 100%,
-              spam-only/noisy ≤ 105%); a spam-only marker newly flags ≤ 2 pt of held-out legit messages
+              spam-only/noisy ≤ 105%); a spam-only marker newly flags ≤ 2 pt of held-out legit messages; replaying the
+              held-out half of the user's inbox, the learned sender weight doesn't raise the cost, for a user who
+              corrects every mistake or one who only marks missed spam
 """
 
 from __future__ import annotations
@@ -281,6 +284,7 @@ def main() -> int:
         "diligent_repeat_campaign_error_ratio": c["diligent"]["repeat_error_ratio"],
         "spam_only_probe_fpr_delta": c["spam_only"]["probe_fpr_delta"],
     }
+    m["inbox_replay"] = c["inbox_replay"]
     # The operating point is the user's choice ("light retraining"): repeat handling vs. drift for a user who only
     # ever marks spam (held-out legit messages it newly flags). These gates hold that choice in place.
     gates["learning_repeats"] = (v["missed_spam"]["right_with_learning"] >= 0.6
@@ -291,6 +295,10 @@ def main() -> int:
     gates["learning_no_harm"] = (c["diligent"]["cost_ratio"] <= 1.02 and c["spam_only"]["cost_ratio"] <= 1.05
                                  and c["noisy"]["cost_ratio"] <= 1.05)
     gates["learning_drift"] = c["spam_only"]["probe_fpr_delta"] <= 0.02
+    # The sender weight is held to the user's own inbox, the only data whose senders send both promos and messages the
+    # user needs: on its held-out half it mustn't make learning cost more than learning without it.
+    held = c["inbox_replay"]["held_out"]
+    gates["learning_inbox"] = all(r["with_sender"]["cost"] <= r["without_sender"]["cost"] for r in held.values())
 
     m["gates"] = gates
     write_json(work("metrics.json"), m)

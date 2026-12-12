@@ -46,6 +46,8 @@ import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.builtins.ListSerializer
+import kotlinx.serialization.builtins.serializer
 import kotlinx.serialization.json.Json
 import java.io.File
 import java.util.concurrent.atomic.AtomicReference
@@ -245,9 +247,9 @@ class ModelSpamEngine(
         }
         val fallback = embedding == null
         val z = if (fallback) {
-            s.head.zFallback(prep.meta, prep.sparse, prep.snd)
+            s.head.zFallback(prep.meta, prep.sparse, prep.snd, prep.sid)
         } else {
-            s.head.z(embedding, prep.meta, prep.sparse, prep.snd)
+            s.head.z(embedding, prep.meta, prep.sparse, prep.snd, prep.sid)
         }
         val p = LinearHead.sigmoid(z)
         val match = s.memory.match(prep.sparse, prep.sid, prep.domains)
@@ -255,7 +257,7 @@ class ModelSpamEngine(
             ?: SpamDecider.modelRule(p, if (fallback) l.fallback else l.full, policy, fallback, prep.otpWithoutLink)
         val cues = if (label != SpamLabel.HAM) {
             val strings = l.featurizer.stringsByIndex(prep.normalized, prep.sid)
-            s.head.explain(embedding, prep.meta, prep.sparse, prep.snd, strings)
+            s.head.explain(embedding, prep.meta, prep.sparse, prep.snd, prep.sid, strings)
         } else {
             emptyList()
         }
@@ -396,7 +398,8 @@ class ModelSpamEngine(
             base
         } else {
             val weights = ExampleWeighting.weights(list, cfg.weights.toWeighting())
-            trainer.train(base, list, weights, cfg.priors.toPriors(), l.targets) { !ctx.isActive }.head.also { ctx.ensureActive() }
+            trainer.train(base, list, weights, cfg.priors.toPriors(), l.targets, cfg.senderCap) { !ctx.isActive }
+                .head.also { ctx.ensureActive() }
         }
         val prev = state.get() ?: return
         val version = prev.version + 1
@@ -421,6 +424,7 @@ class ModelSpamEngine(
         val base = bundle.baseHead
         val changed = (0 until Features.BUCKETS).filter { head.wHash[it] != base.wHash[it] }
         val sndChanged = (0 until Features.BUCKETS).filter { head.wSnd[it] != base.wSnd[it] }
+        val senders = head.wSender.keys.sorted()
         val meta = PersonalMeta(bundle.config.bundleVersion, bundle.config.features.version, bundle.config.encoder.sha256, version, trainedAt, digest)
         HeadCodec.writeAtomic(
             personalFile,
@@ -432,6 +436,8 @@ class ModelSpamEngine(
                 "hash_val" to Block.F32(FloatArray(changed.size) { head.wHash[changed[it]] }),
                 "snd_idx" to Block.I32(sndChanged.toIntArray()),
                 "snd_val" to Block.F32(FloatArray(sndChanged.size) { head.wSnd[sndChanged[it]] }),
+                "sender_ids" to Block.U8(JSON.encodeToString(SENDER_IDS, senders).toByteArray()),
+                "sender_val" to Block.F32(FloatArray(senders.size) { head.wSender.getValue(senders[it]) }),
             ),
         )
     }
@@ -463,8 +469,12 @@ class ModelSpamEngine(
         val vals = (blocks["hash_val"] as? Block.F32)?.data ?: return null
         val sndIdx = (blocks["snd_idx"] as? Block.I32)?.data ?: return null
         val sndVals = (blocks["snd_val"] as? Block.F32)?.data ?: return null
+        val senderIds = (blocks["sender_ids"] as? Block.U8)?.let {
+            runCatching { JSON.decodeFromString(SENDER_IDS, it.data.decodeToString()) }.getOrNull()
+        } ?: return null
+        val senderVals = (blocks["sender_val"] as? Block.F32)?.data ?: return null
         if (wEmbed.size != LinearHead.EMBED_DIM || wMeta.size != Features.N_META) return null
-        if (idx.size != vals.size || sndIdx.size != sndVals.size) return null
+        if (idx.size != vals.size || sndIdx.size != sndVals.size || senderIds.size != senderVals.size) return null
         val base = bundle.baseHead
         fun patched(weights: FloatArray, at: IntArray, values: FloatArray) = weights.copyOf().also {
             for (i in at.indices) if (at[i] in 0 until Features.BUCKETS) it[at[i]] = values[i]
@@ -474,6 +484,7 @@ class ModelSpamEngine(
             wMeta = wMeta,
             wHash = patched(base.wHash, idx, vals),
             wSnd = patched(base.wSnd, sndIdx, sndVals),
+            wSender = senderIds.zip(senderVals.asList()).toMap(),
         )
         return Triple(head, meta.version, meta.trainedAt)
     }
@@ -492,6 +503,7 @@ class ModelSpamEngine(
 
     private companion object {
         val JSON = Json { ignoreUnknownKeys = true }
+        val SENDER_IDS = ListSerializer(String.serializer())
     }
 }
 

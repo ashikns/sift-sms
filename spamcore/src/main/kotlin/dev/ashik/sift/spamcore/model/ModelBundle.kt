@@ -88,13 +88,15 @@ data class ThresholdConfig(val full: ThresholdSet, val fallback: ThresholdSet)
 @Serializable
 data class PersonalizationConfig(
     val priors: PriorsConfig,
+    /** The bound on each sender's learned weight, on the log-odds scale. */
+    @SerialName("sender_cap") val senderCap: Double,
     val weights: WeightsConfig,
     @SerialName("debounce_ms") val debounceMs: Long,
 )
 
 @Serializable
-data class PriorsConfig(val embed: Double, val meta: Double, val hash: Double, val snd: Double) {
-    fun toPriors() = Priors(embed, meta, hash, snd)
+data class PriorsConfig(val embed: Double, val meta: Double, val hash: Double, val snd: Double, val sender: Double) {
+    fun toPriors() = Priors(embed, meta, hash, snd, sender)
 }
 
 @Serializable

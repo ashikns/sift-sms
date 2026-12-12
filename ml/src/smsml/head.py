@@ -1,20 +1,23 @@
-"""The linear head (score_v2) and the on-device personalization objective, mirrored by spamcore.
+"""The linear head (score_v3) and the on-device personalization objective, mirrored by spamcore.
 
 Personalization is MAP logistic regression anchored to the base weights, with each mark measured against the cutoff
 of the tab its label puts the message in:
-    minimize  Σ_i c_i · logloss(z_i − t_i, y_i)  +  ½ Σ_g λ_g ‖w_g − w_base,g‖²
+    minimize  Σ_i c_i · logloss(z_i − t_i, y_i)  +  ½ Σ_g λ_g ‖w_g − w_base,g‖²   subject to  |w_sender| ≤ sender_cap
 where t_i is the logit of the Balanced Spam cutoff for a spam mark and of the Possible-spam cutoff for a not-spam mark
 (Targets). A spam mark therefore pushes its message toward a clear Spam score: plain logistic loss is nearly
 satisfied at p = 0.95, which still leaves the message in the Inbox. The parameters are the embedding block, the
 content metadata, the hashed n-gram weights and the sender × content (SND) weights that occur in the examples (each
-sparse block's "active set"). The bias and the sender-type features stay frozen, so marks only teach the model about
-message content, and a sender only through its pairs with the message's words and link domains. The problem is
-strictly convex, so any converged solver (scipy here, a hand-written L-BFGS in Kotlin) reaches the same optimum.
+sparse block's "active set"), and one weight per sender identity among the examples. The base head has no sender
+weights, so each starts at 0; it moves only with its own sender's marks (up for spam, down for not spam) and takes
+only what their wording doesn't explain. The cap keeps it to a nudge: one sender can send both promos and messages the
+user needs, so a sender can tip a borderline message but never decide one. The bias and the sender-type features stay
+frozen. The problem is strictly convex, so any converged solver (scipy's L-BFGS-B here; in Kotlin, a hand-written
+L-BFGS with an active set for the cap) reaches the same optimum.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 
 import numpy as np
 from scipy.optimize import minimize
@@ -40,8 +43,12 @@ class Head:
     fb_bias: float
     fb_scale: float
     w_meta_fb: np.ndarray
+    # Learned weight per sender identity (SPEC sid); only personalization sets them, so the base-head file has none.
+    w_sender: dict[str, float] = field(default_factory=dict)
 
     def to_blocks(self) -> dict[str, np.ndarray]:
+        if self.w_sender:
+            raise ValueError("a base head has no sender weights")
         f32 = lambda a: np.asarray(a, dtype=np.float32)  # noqa: E731
         return {
             "bias": np.asarray([self.bias], dtype=np.float64),
@@ -73,25 +80,30 @@ class Head:
         return Head.from_blocks(bundle.read(path))
 
     def z(self, emb: np.ndarray | None, meta: np.ndarray, idx: np.ndarray, val: np.ndarray, snd_idx: np.ndarray,
-          snd_val: np.ndarray) -> float:
-        """score_v2 logit, accumulated in double in SPEC order. A missing embedding contributes 0 (its mean)."""
+          snd_val: np.ndarray, sid: str | None = None) -> float:
+        """score_v3 logit, accumulated in double in SPEC order. A missing embedding contributes 0 (its mean)."""
         z = self.bias
         if emb is not None:
             z += float(np.dot(self.w_embed.astype(np.float64), emb.astype(np.float64) - self.mu_embed.astype(np.float64)))
         z += float(np.dot(self.w_meta.astype(np.float64), meta.astype(np.float64) - self.mu_meta.astype(np.float64)))
         z += float(np.dot(self.w_hash[idx].astype(np.float64), val.astype(np.float64)))
         z += self.snd_term(snd_idx, snd_val)
+        z += self.sender_term(sid)
         return z
 
     def z_fallback(self, meta: np.ndarray, idx: np.ndarray, val: np.ndarray, snd_idx: np.ndarray,
-                   snd_val: np.ndarray) -> float:
+                   snd_val: np.ndarray, sid: str | None = None) -> float:
         z = self.fb_bias + self.fb_scale * float(np.dot(self.w_hash[idx].astype(np.float64), val.astype(np.float64)))
         z += float(np.dot(self.w_meta_fb.astype(np.float64), meta.astype(np.float64) - self.mu_meta.astype(np.float64)))
-        z += self.snd_term(snd_idx, snd_val)  # unscaled: the same SND term as the full head
+        z += self.snd_term(snd_idx, snd_val)  # unscaled: the same SND and sender terms as the full head
+        z += self.sender_term(sid)
         return z
 
     def snd_term(self, snd_idx: np.ndarray, snd_val: np.ndarray) -> float:
         return float(np.dot(self.w_snd[snd_idx].astype(np.float64), snd_val.astype(np.float64)))
+
+    def sender_term(self, sid: str | None) -> float:
+        return self.w_sender.get(sid, 0.0) if sid is not None else 0.0
 
 
 def sigmoid(z):
@@ -124,6 +136,9 @@ class Example:
     snd_val: np.ndarray
     label: int
     key: int = 0
+    sid: str | None = None  # the sender's identity (SPEC sid)
+    # Simulation only (s08's inbox replay): added to the base head's logit, to train against out-of-fold scores.
+    offset: float = 0.0
 
 
 FROZEN = 1e5  # a block whose prior is at least this stays at its base weights
@@ -135,6 +150,7 @@ class Priors:
     meta: float = 4.0
     hash: float = 0.5
     snd: float = 0.5
+    sender: float = 1.0
 
 
 @dataclass(frozen=True)
@@ -177,11 +193,12 @@ def example_weights(examples: list[Example], w: Weighting) -> np.ndarray:
 
 
 def personalize(base: Head, examples: list[Example], weights: np.ndarray, priors: Priors, targets: Targets,
-                tol: float = 1e-10, max_iter: int = 500) -> Head:
+                sender_cap: float, tol: float = 1e-10, max_iter: int = 500) -> Head:
     """Exact MAP optimum over the active sets (scipy L-BFGS-B), used as the reference for the Kotlin trainer.
 
     Parameters, in order: the embedding block, the metadata, the hashed n-gram weights of the examples' feature
-    vectors and the SND weights of their SND vectors. The two sparse blocks are separate even where they share a
+    vectors, the SND weights of their SND vectors and the weights of their senders (sorted by sid, each bounded by
+    ±sender_cap; none when the sender prior is frozen). The two sparse blocks are separate even where they share a
     bucket index.
     """
     use = [i for i in range(len(examples)) if weights[i] > 0]
@@ -189,25 +206,28 @@ def personalize(base: Head, examples: list[Example], weights: np.ndarray, priors
         return base
     active = np.unique(np.concatenate([examples[i].idx for i in use]).astype(np.int64))
     snd_active = np.unique(np.concatenate([examples[i].snd_idx for i in use]).astype(np.int64))
+    senders = [] if priors.sender >= FROZEN else sorted({examples[i].sid for i in use if examples[i].sid is not None})
     pos = {int(k): j for j, k in enumerate(active)}
     snd_pos = {int(k): j for j, k in enumerate(snd_active)}
-    d_e, d_m, d_h = EMBED_DIM, N_META, len(active)
-    o_h, o_s = d_e + d_m, d_e + d_m + d_h
+    sender_pos = {s: j for j, s in enumerate(senders)}
+    d_e, d_m, d_h, d_s = EMBED_DIM, N_META, len(active), len(snd_active)
+    o_h, o_s, o_b = d_e + d_m, d_e + d_m + d_h, d_e + d_m + d_h + d_s
     w0 = np.concatenate([
         base.w_embed.astype(np.float64), base.w_meta.astype(np.float64), base.w_hash[active].astype(np.float64),
-        base.w_snd[snd_active].astype(np.float64),
+        base.w_snd[snd_active].astype(np.float64), np.array([base.sender_term(s) for s in senders], dtype=np.float64),
     ])
     lam = np.empty_like(w0)
     lam[:d_e] = priors.embed
     lam[d_e:o_h] = priors.meta
     lam[o_h:o_s] = priors.hash
-    lam[o_s:] = priors.snd
+    lam[o_s:o_b] = priors.snd
+    lam[o_b:] = priors.sender
     frozen = np.zeros_like(w0, dtype=bool)
     frozen[d_e + SENDER_SLICE.start:d_e + SENDER_SLICE.stop] = True
     frozen[:d_e] |= priors.embed >= FROZEN
     frozen[d_e:o_h] |= priors.meta >= FROZEN
     frozen[o_h:o_s] |= priors.hash >= FROZEN
-    frozen[o_s:] |= priors.snd >= FROZEN
+    frozen[o_s:o_b] |= priors.snd >= FROZEN
     mu_e = base.mu_embed.astype(np.float64)
     mu_m = base.mu_meta.astype(np.float64)
     rows_e = np.stack([
@@ -218,15 +238,21 @@ def personalize(base: Head, examples: list[Example], weights: np.ndarray, priors
                   examples[i].val.astype(np.float64)) for i in use]
     snd_rows = [(np.array([snd_pos[int(k)] for k in examples[i].snd_idx], dtype=np.int64),
                  examples[i].snd_val.astype(np.float64)) for i in use]
+    # Each example's sender weight, or none (-1).
+    b_col = np.array([sender_pos.get(examples[i].sid, -1) for i in use], dtype=np.int64)
+    has_b = b_col >= 0
     y = np.array([examples[i].label for i in use], dtype=np.float64)
     c = np.array([weights[i] for i in use], dtype=np.float64)
     t = np.where(y == 1.0, targets.spam, targets.ham)
+    offset = np.array([examples[i].offset for i in use], dtype=np.float64)
 
     def f(theta: np.ndarray):
-        we, wm, wh, ws = theta[:d_e], theta[d_e:o_h], theta[o_h:o_s], theta[o_s:]
+        we, wm, wh, ws, wb = theta[:d_e], theta[d_e:o_h], theta[o_h:o_s], theta[o_s:o_b], theta[o_b:]
+        zb = np.zeros(len(use))
+        zb[has_b] = wb[b_col[has_b]]
         # Each logit relative to its mark's target
-        z = base.bias - t + rows_e @ we + rows_m @ wm + np.array([wh[p] @ v for p, v in hash_rows]) \
-            + np.array([ws[p] @ v for p, v in snd_rows])
+        z = base.bias + offset - t + rows_e @ we + rows_m @ wm + np.array([wh[p] @ v for p, v in hash_rows]) \
+            + np.array([ws[p] @ v for p, v in snd_rows]) + zb
         # logloss = log(1 + e^z) - y z, computed stably
         loss = float(np.sum(c * (np.logaddexp(0.0, z) - y * z)))
         diff = theta - w0
@@ -239,26 +265,34 @@ def personalize(base: Head, examples: list[Example], weights: np.ndarray, priors
         for (p, v), ri in zip(hash_rows, r):
             np.add.at(gh, p, ri * v)
         g[o_h:o_s] = gh
-        gs = np.zeros(len(snd_active))
+        gs = np.zeros(d_s)
         for (p, v), ri in zip(snd_rows, r):
             np.add.at(gs, p, ri * v)
-        g[o_s:] = gs
+        g[o_s:o_b] = gs
+        gb = np.zeros(len(senders))
+        np.add.at(gb, b_col[has_b], r[has_b])
+        g[o_b:] = gb
         g += lam * diff
         g[frozen] = 0.0
         return loss, g
 
-    res = minimize(f, w0.copy(), jac=True, method="L-BFGS-B", options={"maxiter": max_iter, "gtol": tol, "ftol": 1e-15})
+    bounds = [(None, None)] * o_b + [(-sender_cap, sender_cap)] * len(senders)
+    res = minimize(f, w0.copy(), jac=True, method="L-BFGS-B", bounds=bounds,
+                   options={"maxiter": max_iter, "gtol": tol, "ftol": 1e-15})
     theta = res.x
     w_hash = base.w_hash.copy()
     w_hash[active] = theta[o_h:o_s].astype(np.float32)
     w_snd = base.w_snd.copy()
-    w_snd[snd_active] = theta[o_s:].astype(np.float32)
+    w_snd[snd_active] = theta[o_s:o_b].astype(np.float32)
+    w_sender = dict(base.w_sender)
+    w_sender.update({s: float(np.float32(theta[o_b + j])) for s, j in sender_pos.items()})
     return replace(
         base,
         w_embed=theta[:d_e].astype(np.float32),
         w_meta=theta[d_e:o_h].astype(np.float32),
         w_hash=w_hash,
         w_snd=w_snd,
+        w_sender=w_sender,
     )
 
 

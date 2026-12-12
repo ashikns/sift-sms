@@ -14,8 +14,9 @@ enum class SpamLabel { HAM, SUSPICIOUS, SPAM }
 enum class Sensitivity { CONSERVATIVE, BALANCED, AGGRESSIVE }
 
 /**
- * Why a verdict was reached; drives the "Why?" explanation in the UI. Every verdict is about one message's own
- * content, since one sender can send both a promo and a one-time passcode.
+ * Why a verdict was reached; drives the "Why?" explanation in the UI. Every verdict is about one message, judged by its
+ * own content: its sender adds at most a small, capped weight learned from the user's marks, since one sender can send
+ * both a promo and a one-time passcode.
  */
 enum class Reason {
     SIMILAR_TO_SPAM,
@@ -28,13 +29,14 @@ enum class Reason {
 
 /**
  * Facts about the channel a message arrived on. They feed the message's own score (sender-type features, the DLT
- * category, and the sender paired with the message's words and link domains); the sender never decides a verdict by
- * itself.
+ * category, the sender paired with the message's words and link domains, and the sender's own learned weight); the
+ * sender never decides a verdict by itself.
  *
  * @param key normalized sender key: E.164 number, short-code digits, upper-cased alphanumeric ID, or lower-cased email.
  *   Its identity (ml/SPEC.md sid: one per DLT sender across routes and categories, e.g. `ICICIT` for `AX-ICICIT-S`)
- *   scopes the sender × content features, and "not spam" near-duplicate matches can require the same one. A DLT
- *   header's category suffix (`S` in `AX-ICICIT-S`) only contributes a small, fixed weight to the score.
+ *   scopes the sender × content features and the sender's learned weight (capped, from the user's marks of its
+ *   messages), and "not spam" near-duplicate matches can require the same one. A DLT header's category suffix (`S` in
+ *   `AX-ICICIT-S`) only contributes a small, fixed weight to the score.
  * @param international the number's country differs from the SIM's.
  * @param firstContact no earlier message from this sender exists.
  */
@@ -86,8 +88,8 @@ data class TrainingExample(
     val createdAt: Long,
     val embedding: FloatArray?,
     /**
-     * The sender's normalized key (see [SenderInfo.key]): the mark also teaches the model about this sender's wording,
-     * and its "not spam" near-duplicates can require the same sender.
+     * The sender's normalized key (see [SenderInfo.key]): the mark also teaches the model about this sender's wording
+     * and, within a cap, about the sender itself, and its "not spam" near-duplicates can require the same sender.
      */
     val senderKey: String = "",
 ) {

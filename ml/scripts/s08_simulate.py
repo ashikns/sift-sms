@@ -4,8 +4,8 @@
 
 Streams (validation clusters + modern dev messages, ~25% spam, campaigns arriving in bursts, ham from a set of
 repeat senders) are replayed against simulated users. A message whose source records its sender keeps that sender
-(its sid) and its sender × content (SND) vector; the others get a simulated sender for the memory's same-sender rule
-and no SND vector, so for them the snd prior is a no-op.
+(its sid) and its sender × content (SND) vector; the others get a simulated sender (for the memory's same-sender rule
+and the learned sender weight) and no SND vector, so for them the snd prior is a no-op.
   diligent   marks every missed spam; finds a false positive in the spam folder with probability 0.3
   spam_only  only ever marks missed spam (the drift scenario)
   noisy      like diligent, but 5% of marks are wrong
@@ -15,6 +15,11 @@ retrained (MAP, each mark against the cutoff its label asks for: head.Targets). 
 messages a retrain newly flags).
 Cost = 5·FP + 1·FN. Picks the grid point with the lowest diligent-user cost whose spam_only probe-FPR increase
 stays ≤ 0.3 points, and writes data/work/personalization.json.
+
+--confirm also replays the user's own inbox in arrival order, with and without the learned sender weight, for a user
+who corrects every mistake and one who only marks missed spam: the older half from s06's out-of-fold logits (each
+message scored by a model that didn't learn its template), and the held-out half (inbox_eval) as s09 reports it. Only
+these streams have real senders that send both promos and messages the user needs.
 """
 
 from __future__ import annotations
@@ -37,11 +42,14 @@ import numpy as np
 import pandas as pd
 import scipy.sparse as sp
 
-from smsml.decide import SPAM, Thresholds, decide
+from smsml.decide import SPAM, SUSPICIOUS, Thresholds, decide
 from smsml.features import META_NAMES, sender_id
 from smsml.head import Example, Head, Priors, Targets, Weighting, example_weights, personalize
 from smsml.pipeline import (BUNDLE_WORK, WORKERS, config, featurize, load_modern_eval, sender_key, sender_meta,
                             senders_of, work, write_json)
+
+sys.path.insert(0, str(__import__("pathlib").Path(__file__).resolve().parent))
+from s07b_sender_prior import sender_z  # noqa: E402
 
 FROZEN = 1e6  # a prior this strong keeps a block at its base weights
 PERSONAL = {"personal", "first_contact"}
@@ -59,7 +67,7 @@ class Msg:
     snd_idx: np.ndarray
     snd_val: np.ndarray
     sid: str | None  # the message's own sender, when its source records one
-    sender: str  # who sends it in the stream: the sid, else a simulated sender
+    sender: str  # who sends it in the stream: the sid, else a simulated sender ("" before a stream assigns one)
     cluster: str
     text: str = ""
 
@@ -133,16 +141,26 @@ class Memory:
         return best
 
 
+def who(m: Msg) -> str | None:
+    """The sender identity the learned sender weight belongs to: the stream's sender, else the message's own sid."""
+    return m.sender or m.sid
+
+
 def z_of(head: Head, m: Msg) -> float:
-    return head.z(m.emb, m.meta, m.idx, m.val, m.snd_idx, m.snd_val)
+    return head.z(m.emb, m.meta, m.idx, m.val, m.snd_idx, m.snd_val, who(m))
 
 
 def priors_of(params: dict) -> Priors:
-    return Priors(params["embed"], params["meta"], params["hash"], params["snd"])
+    return Priors(params["embed"], params["meta"], params["hash"], params["snd"], params["sender"])
 
 
-def example_of(m: Msg, label: int, key: int) -> Example:
-    return Example(m.emb, m.meta, m.idx, m.val, m.snd_idx, m.snd_val, label, key=key)
+def example_of(m: Msg, label: int, key: int, offset: float = 0.0) -> Example:
+    return Example(m.emb, m.meta, m.idx, m.val, m.snd_idx, m.snd_val, label, key=key, sid=who(m), offset=offset)
+
+
+def retrain(base: Head, examples: list[Example], params: dict, targets: Targets) -> Head:
+    weights = example_weights(examples, Weighting(ham=params["ham"]))
+    return personalize(base, examples, weights, priors_of(params), targets, params["sender_cap"], tol=1e-6, max_iter=200)
 
 
 def probe_fpr(head: Head, probes: list[Msg], t: float) -> float:
@@ -152,9 +170,7 @@ def probe_fpr(head: Head, probes: list[Msg], t: float) -> float:
 def simulate(args) -> dict:
     (cfg_key, params, user, seed, stream, probes, base, thr) = args
     rng = np.random.default_rng(seed + 7)
-    priors = priors_of(params)
     targets = Targets.of(thr)
-    weighting = Weighting(ham=params["ham"])
     mem = Memory(params["tau_spam"], 0.90)
     head, examples = base, []
     t_bal = thr.balanced
@@ -189,7 +205,7 @@ def simulate(args) -> dict:
         examples.append(example_of(m, mark, k))
         mem.add(m.idx, m.val, mark, m.sender)
         marks += 1
-        head = personalize(base, examples, example_weights(examples, weighting), priors, targets, tol=1e-6, max_iter=200)
+        head = retrain(base, examples, params, targets)
     n = len(errs)
     thirds = [float(np.mean(errs[i * n // 3:(i + 1) * n // 3])) for i in range(3)]
     return {"cfg": cfg_key, "user": user, "seed": seed, "cost": int(cost), "marks": marks, "thirds": thirds,
@@ -201,9 +217,7 @@ def missed_campaign(args) -> tuple[int, int, int, int]:
     """One campaign the base model misses, replayed alone: the user marks every miss. Returns (later messages,
     caught with learning, caught by the base model, marks)."""
     msgs, params, base, thr = args
-    priors = priors_of(params)
     targets = Targets.of(thr)
-    weighting = Weighting(ham=params["ham"])
     mem = Memory(params["tau_spam"], 0.90)
     head, examples, marks, later, caught, caught_base = base, [], 0, 0, 0, 0
     for k, m in enumerate(msgs):
@@ -219,7 +233,7 @@ def missed_campaign(args) -> tuple[int, int, int, int]:
             examples.append(example_of(m, 1, k))
             mem.add(m.idx, m.val, 1, m.sender)
             marks += 1
-            head = personalize(base, examples, example_weights(examples, weighting), priors, targets, tol=1e-6, max_iter=200)
+            head = retrain(base, examples, params, targets)
     return later, caught, caught_base, marks
 
 
@@ -227,9 +241,7 @@ def variant_campaign(args) -> tuple[int, int, int]:
     """A message the base model gets wrong plus its variants, as one sender campaign. The user corrects every
     mistake. Returns (variants, right with learning, right with the base model)."""
     msgs, params, base, thr = args
-    priors = priors_of(params)
     targets = Targets.of(thr)
-    weighting = Weighting(ham=params["ham"])
     mem = Memory(params["tau_spam"], 0.90)
     head, examples, n, right, right_base = base, [], 0, 0, 0
     for k, m in enumerate(msgs):
@@ -244,8 +256,73 @@ def variant_campaign(args) -> tuple[int, int, int]:
         if (label == SPAM) != (m.y == 1):
             examples.append(example_of(m, m.y, k))
             mem.add(m.idx, m.val, m.y, m.sender)
-            head = personalize(base, examples, example_weights(examples, weighting), priors, targets, tol=1e-6, max_iter=200)
+            head = retrain(base, examples, params, targets)
     return n, right, right_base
+
+
+REPLAY_USERS = ("every_mistake", "spam_only")
+
+
+def inbox_replay(args) -> dict:
+    """One half of the user's inbox in arrival order, decided like the engine does and learning only from marks:
+    `every_mistake` marks every legit message put in Spam and every promo left out of it, `spam_only` only the latter.
+    `msgs` holds each message with its offset from the base head's logit (out of fold for the older half). Counts the
+    legit messages put in Spam (fp), the promos left out (fn), the legit messages badged Possible spam, and the errors
+    in the later half of the replay."""
+    msgs, params, base, thr, user = args
+    targets = Targets.of(thr)
+    mem = Memory(params["tau_spam"], 0.90)
+    head, examples, errs = base, [], []
+    fp = fn = badged = 0
+    for k, (m, offset) in enumerate(msgs):
+        z = z_of(head, m) + offset
+        label, _ = decide(memory_match=mem.match(m.idx, m.val, m.sender), p=1 / (1 + np.exp(-z)),
+                          otp_no_url=m.meta[OTP] == 1.0 and m.meta[URLS] == 0.0, thresholds=thr)
+        is_fp, is_fn = label == SPAM and m.y == 0, label != SPAM and m.y == 1
+        fp += is_fp
+        fn += is_fn
+        badged += label == SUSPICIOUS and m.y == 0
+        errs.append(is_fp or is_fn)
+        mark = 1 if is_fn else (0 if is_fp and user == "every_mistake" else None)
+        if mark is None:
+            continue
+        examples.append(example_of(m, mark, k, offset))
+        mem.add(m.idx, m.val, mark, m.sender)
+        head = retrain(base, examples, params, targets)
+    return {"fp": int(fp), "fn": int(fn), "cost": int(5 * fp + fn), "badged": int(badged), "marks": len(examples),
+            "messages": len(msgs), "later_half_errors": int(sum(errs[len(errs) // 2:]))}
+
+
+def inbox_halves(sub: pd.DataFrame, emb, X, S, meta, base: Head) -> dict[str, list[tuple[Msg, float]]]:
+    """The user's inbox in arrival order, each message with its replay offset from the base head's logit: the older
+    half (train/val) starts from s06's out-of-fold logits plus the sender features (as s07b scores them), the held-out
+    half (inbox_eval) from the full head's logits (offset 0). `meta` must carry the phone's sender features."""
+    oof = np.load(work("inbox_oof.npz"))
+    start = dict(zip(oof["rows"].tolist(), sender_z(base, oof["z"], meta[oof["rows"]]).tolist()))
+    held = np.flatnonzero(((sub["source"] == "inbox") & (sub["split"] == "inbox_eval")).to_numpy())
+    ts = sub["timestamp"]
+    out = {}
+    for half, rows in (("older", np.asarray(oof["rows"])), ("held_out", held)):
+        msgs = []
+        for i in sorted(rows.tolist(), key=lambda r: (ts.iloc[r], r)):
+            sid = sender_id(sender_key(sub["sender"].iloc[i]))
+            m = Msg(int(sub["label"].iloc[i]), emb[i], meta[i], X[i].indices, X[i].data, S[i].indices, S[i].data, sid,
+                    sid or "", str(sub["cluster_id"].iloc[i]))
+            msgs.append((m, start[i] - z_of(base, m) if half == "older" else 0.0))
+        out[half] = msgs
+    return out
+
+
+def replay_inbox(halves, params, base, thr) -> dict:
+    """Both halves, both users, with the learned sender weight and without it (its prior frozen)."""
+    variants = {"with_sender": params, "without_sender": {**params, "sender": FROZEN}}
+    keys = [(h, u, v) for h in halves for u in REPLAY_USERS for v in variants]
+    with ProcessPoolExecutor(WORKERS) as ex:
+        res = list(ex.map(inbox_replay, [(halves[h], variants[v], base, thr, u) for h, u, v in keys]))
+    out: dict = {}
+    for (h, u, v), r in zip(keys, res):
+        out.setdefault(h, {}).setdefault(u, {})[v] = r
+    return out
 
 
 def variant_scenarios(pool, params, base, thr, n_variants: int = 4, cap: int = 300) -> dict:
@@ -302,7 +379,7 @@ def variant_scenarios(pool, params, base, thr, n_variants: int = 4, cap: int = 3
     return out
 
 
-def confirm(pool, probes, base, thr, override: dict | None = None, write: bool = True) -> int:
+def confirm(pool, probes, base, thr, halves, override: dict | None = None, write: bool = True) -> int:
     pers = json.loads(work("personalization.json").read_text())
     params = {**pers["best"]["params"], **(override or {})}
     seeds = [11, 12, 13, 14, 15, 16, 17, 18]
@@ -358,6 +435,13 @@ def confirm(pool, probes, base, thr, override: dict | None = None, write: bool =
         if v.get("seeds"):
             print(f"{name}: {v['seeds']} messages x 4 variants: variants handled right {v['right_with_learning']:.0%} "
                   f"with learning vs {v['right_with_base_model']:.0%} with the base model")
+    out["inbox_replay"] = replay_inbox(halves, params, base, thr)
+    for half, users in out["inbox_replay"].items():
+        for user, r in users.items():
+            w, wo = r["with_sender"], r["without_sender"]
+            print(f"inbox replay, {half} half ({w['messages']} messages), user marks {user}: with the sender weight "
+                  f"{w['fp']} legit in Spam, {w['fn']} promos missed, {w['badged']} legit badged, {w['marks']} marks "
+                  f"(cost {w['cost']}); without {wo['fp']}, {wo['fn']}, {wo['badged']}, {wo['marks']} (cost {wo['cost']})")
     if write:
         if override:
             pers["best"]["params"] = params
@@ -424,23 +508,27 @@ def main() -> int:
 
     pc = cfg["personalization"]
     if args.confirm:
-        return confirm(pool, probes, base, thr, override=args.override, write=not args.no_write)
+        halves = inbox_halves(sub, emb, X, S, meta, base)
+        return confirm(pool, probes, base, thr, halves, override=args.override, write=not args.no_write)
     # FROZEN as a prior strength pins a block at its base weights. Learning the dense blocks (embedding, message
     # features) from a few mostly-spam marks shifts every message's score; the sparse n-gram weights only touch
     # messages that share the marked messages' n-grams, and the SND weights only those that also share their sender.
+    # The sender weight's prior and cap come from pipeline.yaml: only the inbox replay (--confirm) has real senders
+    # that send both promos and messages the user needs, which is what they're set against.
+    sender = {"sender": [pc["priors"]["sender"]], "sender_cap": [pc["sender_cap"]]}
     if args.quick:
         grid = {"embed": [FROZEN], "meta": [FROZEN], "hash": [pc["priors"]["hash"]], "snd": [pc["priors"]["snd"]],
-                "ham": [1.0], "tau_spam": [0.85]}
+                **sender, "ham": [1.0], "tau_spam": [0.85]}
         seeds = [1]
     else:
         grid = {"embed": [1.0, FROZEN], "meta": [4.0, FROZEN], "hash": [0.15, 0.25, 0.5, 1.0],
-                "snd": [0.1, 0.5, FROZEN], "ham": [1.0], "tau_spam": [0.80, 0.90]}
+                "snd": [0.1, 0.5, FROZEN], **sender, "ham": [1.0], "tau_spam": [0.80, 0.90]}
         seeds = [1, 2, 3]
     streams = {s: build_stream(s, pool) for s in seeds}
     jobs = []
     configs = []
-    for emb_p, meta_p, h, snd, ham, tau in itertools.product(*grid.values()):
-        params = {"embed": emb_p, "meta": meta_p, "hash": h, "snd": snd, "ham": ham, "tau_spam": tau}
+    for values in itertools.product(*grid.values()):
+        params = dict(zip(grid, values))
         key = json.dumps(params, sort_keys=True)
         configs.append((key, params))
         for user in ("diligent", "spam_only", "noisy"):

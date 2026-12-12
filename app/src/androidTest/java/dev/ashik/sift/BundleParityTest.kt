@@ -61,7 +61,8 @@ class BundleParityTest {
             if (ids.toList() != c["ids"]!!.jsonArray.map { it.jsonPrimitive.long }) { failures += "case $i: ids"; continue }
             val sparse = Features.sparse(n, head.idf)
             val sender = c["sender"]!!.jsonPrimitive.contentOrNull
-            val snd = Features.snd(Features.senderId(sender), n)
+            val sid = Features.senderId(sender)
+            val snd = Features.snd(sid, n)
             val meta = Features.metadata(n, SenderFeatures(dlt = Features.dltCategory(sender)))
             val s = SystemClock.elapsedRealtimeNanos()
             val emb = encoder.embed(ids)
@@ -72,7 +73,7 @@ class BundleParityTest {
             var nb = 0.0
             for (k in py.indices) { dot += py[k].toDouble() * emb[k]; na += py[k].toDouble() * py[k]; nb += emb[k].toDouble() * emb[k] }
             minCos = minOf(minCos, dot / sqrt(na * nb))
-            val p = LinearHead.sigmoid(head.z(emb, meta, sparse, snd))
+            val p = LinearHead.sigmoid(head.z(emb, meta, sparse, snd, sid))
             val pPy = c["p"]!!.jsonPrimitive.double
             dps += abs(p - pPy)
             if ((p >= threshold) != (pPy >= threshold)) flips++
