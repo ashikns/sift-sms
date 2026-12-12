@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # End-to-end checks on the emulator: real SMS delivery (adb emu sms send), spam placement, notifications,
-# one sender in both tabs, mute, multipart, learning from feedback, the learning entries page, a rescan of all history, the re-check after a
-# retrain, role loss + reconcile, Doze, search. Emulator only.
+# one sender in both tabs, mute, multipart, learning from feedback, the learning entries page, an SMS that starts a killed Sift, a rescan of
+# all history, the re-check after a retrain, role loss + reconcile, Doze, search. Emulator only.
 #
 #   scripts/emulator.sh          # boot the AVD (once)
 #   scripts/e2e.sh               # build + install the debug app, run every scenario
@@ -252,6 +252,27 @@ wait_until 20 unmarked && pass "the deleted entry's message loses its mark and g
 wait_until 5 is_unread "$(num 4)" && pass "the message the model judged again is unread" || fail "re-judged message read=$(msg_field "$(num 4)" read)"
 $A shell input keyevent KEYCODE_BACK
 $A shell input keyevent KEYCODE_HOME
+
+step "Cold start"
+# Android kills Sift in the background to free memory, and the next SMS starts it again. That message's verdict must
+# already know the marks: a near-duplicate of a marked message that starts the process lands in Spam.
+COLD_A="Hello, is this Daniel? We spoke at the wine tasting in Napa last month. I'd love to catch up over lunch soon. $RUN"
+COLD_B="Hello, is this Daniel? We spoke at the wine tasting in Napa last month. Would love to catch up over lunch soon. $RUN"
+send_sms "$(num 12)" "$COLD_A"
+wait_until 15 folder_is "$(num 12)" 0 && pass "a new opener starts in Inbox" || fail "opener folder=$(conv_field "$(num 12)" folder)"
+idle
+call markSpam "$(msg_field "$(num 12)" id)" >/dev/null
+idle
+running() { [[ -n "$($A shell pidof "$PKG" | tr -d '\r')" ]]; }
+# `am kill` stands in for the low-memory killer. It only kills a background process, so it succeeds once the re-check the
+# mark started has finished. Nothing may query the debug provider until the SMS arrives: that would start Sift itself.
+killed() { $A shell am kill "$PKG" >/dev/null 2>&1; ! running; }
+wait_until 90 killed && pass "Sift's process was killed in the background" || fail "Sift still running"
+send_sms "$(num 13)" "$COLD_B"
+wait_until 30 running && pass "the SMS started Sift" || fail "the SMS didn't start Sift"
+wait_until 30 folder_is "$(num 13)" 1 && pass "its near-duplicate of the marked opener lands in Spam" \
+  || fail "near-duplicate at a cold start: folder=$(conv_field "$(num 13)" folder) reason=$(msg_field "$(num 13)" reason)"
+[[ "$(msg_field "$(num 13)" reason)" == "SIMILAR_TO_SPAM" ]] && pass "reason SIMILAR_TO_SPAM" || fail "cold start reason=$(msg_field "$(num 13)" reason)"
 
 step "Backfill and rescan of all history"
 # Old history is classified like any other: the backfill has no time window.

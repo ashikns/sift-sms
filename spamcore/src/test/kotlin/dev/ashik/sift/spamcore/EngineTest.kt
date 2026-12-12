@@ -13,6 +13,7 @@ import dev.ashik.sift.spamcore.normalize.Resources
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.runBlocking
 import org.junit.jupiter.api.AfterEach
 import org.junit.jupiter.api.Assertions.assertArrayEquals
@@ -23,6 +24,7 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.Test
 import org.junit.jupiter.api.io.TempDir
 import java.io.File
+import java.io.IOException
 import kotlin.math.ln
 import kotlin.math.sqrt
 
@@ -39,6 +41,14 @@ class EngineTest {
         override suspend fun loadAll() = rows.values.toList()
         override suspend fun upsert(examples: List<TrainingExample>) { examples.forEach { rows[it.messageId] = it } }
         override suspend fun delete(messageIds: Collection<Long>) { messageIds.forEach { rows.remove(it) } }
+    }
+
+    /** Reads the marks slowly, like the database in a process that an incoming SMS just started. */
+    class SlowStore(private val rows: ExampleStore, private val delayMs: Long) : ExampleStore by rows {
+        override suspend fun loadAll(): List<TrainingExample> {
+            delay(delayMs)
+            return rows.loadAll()
+        }
     }
 
     /** Deterministic stand-in for the transformer: a normalized bag of token ids ([shift] makes a "different model"). */
@@ -185,6 +195,39 @@ class EngineTest {
         assertEquals(1, second.info.value.modelVersion)
         val v = second.classify(input("Final notice: unpaid toll balance, pay at toll-pay.top"), DecisionPolicy()).verdict
         assertEquals(Reason.SIMILAR_TO_SPAM, v.reason)
+    }
+
+    @Test
+    fun `a restarted engine knows the marks from its first classification`() = runBlocking {
+        // An incoming SMS can start the process: its verdict must already match the marks, however slowly they load.
+        val store = MemoryStore()
+        val bundle = writeBundle(File(tmp, "bundle"))
+        val first = engine(store, bundle)
+        first.learn(listOf(example(70, "Your parcel is held at the depot, schedule redelivery at parcel-help.top/r?id=88", UserLabel.SPAM)))
+        first.awaitIdle()
+
+        val restarted = engine(SlowStore(store, delayMs = 300), bundle)
+        val v = restarted.classify(input("Your parcel is held at the depot, schedule redelivery at parcel-help.top/r?id=91"), DecisionPolicy()).verdict
+        assertEquals(SpamLabel.SPAM to Reason.SIMILAR_TO_SPAM, v.label to v.reason)
+        assertEquals(70L, v.similarMessageId)
+    }
+
+    @Test
+    fun `unreadable marks leave the engine classifying and the personalized model as it was`() = runBlocking {
+        val store = MemoryStore()
+        val bundle = writeBundle(File(tmp, "bundle"))
+        val first = engine(store, bundle)
+        first.learn(listOf(example(75, "Final notice: unpaid toll balance, pay at toll-pay.top", UserLabel.SPAM)))
+        first.awaitIdle()
+
+        val broken = object : ExampleStore by store {
+            override suspend fun loadAll(): List<TrainingExample> = throw IOException("database unavailable")
+        }
+        val restarted = engine(broken, bundle)
+        val v = restarted.classify(input("WINNER! Claim your prize gift card now"), DecisionPolicy()).verdict
+        assertEquals(SpamLabel.SPAM to Reason.MODEL, v.label to v.reason)
+        restarted.awaitIdle()
+        assertEquals(1, restarted.info.value.modelVersion) // kept, not retrained without the marks
     }
 
     @Test

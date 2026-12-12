@@ -104,9 +104,12 @@ class Featurizer(private val bundle: ModelBundle) {
 /**
  * The on-device spam engine: bundle model + personalized head + near-duplicate memory.
  *
- * Classification reads an immutable [PersonalState] snapshot and takes no locks. All learning runs on a single
- * writer (examples map, memory updates, retrains); retraining is debounced, it learns only from the user's marks, and the
- * personalized weights are saved with an atomic rename. Every failure path fails open (HAM, [Reason.UNAVAILABLE]).
+ * Loading puts the user's stored marks in the near-duplicate memory before anything is classified, so a process that an
+ * incoming SMS started still catches near-duplicates of marked messages; the marks' embeddings and the check of the
+ * personalized model follow in the background. Classification reads an immutable [PersonalState] snapshot and takes no
+ * locks once loaded. All learning runs on a single writer (examples map, memory updates, retrains); retraining is
+ * debounced, it learns only from the user's marks, and the personalized weights are saved with an atomic rename. Every
+ * failure path fails open (HAM, [Reason.UNAVAILABLE]).
  */
 @OptIn(ExperimentalCoroutinesApi::class)
 class ModelSpamEngine(
@@ -125,6 +128,11 @@ class ModelSpamEngine(
     }
 
     private class PersonalState(val head: LinearHead, val memory: LabeledMemory, val version: Int, val lastTrainedAt: Long?)
+
+    /** A stored mark with its text features: all the near-duplicate memory needs. */
+    private class StoredMark(val example: TrainingExample, val features: Featurizer.Prepared) {
+        val entry get() = LabeledMemory.Entry(example.messageId, example.trainingLabel(), features.sparse, features.sid, features.domains)
+    }
 
     @Serializable
     private data class PersonalMeta(
@@ -181,11 +189,12 @@ class ModelSpamEngine(
                     val l = Loaded(bundle, Featurizer(bundle), encoder)
                     val cfg = bundle.config.knn
                     val (head, version, trainedAt) = loadPersonalHead(bundle) ?: Triple(bundle.baseHead, 0, null)
-                    state.set(PersonalState(head, LabeledMemory(cfg.tauSpam, cfg.tauHam), version, trainedAt))
+                    val marks = loadMarks(l)
+                    val memory = LabeledMemory(cfg.tauSpam, cfg.tauHam).withAll(marks.orEmpty().map { it.entry })
+                    state.set(PersonalState(head, memory, version, trainedAt))
                     loaded = l
                     publishInfo()
-                    // Examples and the memory load in the background so the first classification isn't delayed.
-                    loadJob = scope.launch(writer) { loadExamples(l) }
+                    if (marks != null) loadJob = scope.launch(writer) { loadExamples(l, marks) }
                     l
                 } catch (c: CancellationException) {
                     throw c
@@ -196,6 +205,19 @@ class ModelSpamEngine(
                 }
             }
         }
+    }
+
+    /**
+     * The stored marks with their text features, or null when they can't be read: this process then classifies without
+     * them and doesn't retrain, so the saved personalized model stays as it is.
+     */
+    private suspend fun loadMarks(l: Loaded): List<StoredMark>? = try {
+        store.loadAll().map { StoredMark(it, features(l, it)) }
+    } catch (c: CancellationException) {
+        throw c
+    } catch (t: Throwable) {
+        log("loading learned examples failed", t)
+        null
     }
 
     override suspend fun classify(input: SmsInput, policy: DecisionPolicy, embedding: FloatArray?): Scored = try {
@@ -281,19 +303,22 @@ class ModelSpamEngine(
 
     // ---- writer-confined helpers ----
 
-    private suspend fun loadExamples(l: Loaded) {
+    /**
+     * Adds the stored [marks], already in the memory, to the training examples. Their stored embeddings come from the
+     * encoder that was current when each mark was made: if an update changed the encoder, they are recomputed from the
+     * stored text, once, and written back.
+     */
+    private suspend fun loadExamples(l: Loaded, marks: List<StoredMark>) {
         try {
-            val stored = store.loadAll()
-            // Stored embeddings come from the encoder that was current when each mark was made. If an update changed
-            // the encoder, recompute them from the stored text, once, and write them back.
             val encoderSha = l.bundle.config.encoder.sha256
             val embeddedWith = runCatching { embeddingsMarker.readText().trim() }.getOrNull()
             val reembed = embeddedWith != null && embeddedWith != encoderSha
             val refreshed = ArrayList<TrainingExample>()
-            for (ex in stored) {
+            for (mark in marks) {
                 coroutineContext.ensureActive()
-                if (ex.messageId in examples) continue
-                val p = prepare(l, ex, useStoredEmbedding = !reembed)
+                val ex = mark.example
+                if (ex.messageId in examples) continue // marked again since loading read it
+                val p = prepare(l, ex, mark.features, useStoredEmbedding = !reembed)
                 examples[ex.messageId] = p
                 if (reembed && p.embedding != null) refreshed += ex.copy(embedding = p.embedding)
             }
@@ -302,7 +327,6 @@ class ModelSpamEngine(
                 runCatching { stateDir.mkdirs(); embeddingsMarker.writeText(encoderSha) }
             }
             examplesLoaded = true
-            updateMemory { mem -> mem.withAll(examples.values.map { it.toEntry() }) }
             // Rebuild the personalized model when the saved one doesn't match the examples, or when it was discarded
             // (an update shipped a new bundle) while there are examples to learn from.
             val current = state.get()
@@ -317,13 +341,20 @@ class ModelSpamEngine(
         }
     }
 
-    private fun prepare(l: Loaded, ex: TrainingExample, useStoredEmbedding: Boolean = true): PreparedExample {
-        val prep = l.featurizer.prepare(ex.body, SenderInfo(ex.senderKey, ex.senderKind, ex.international, ex.firstContact))
+    private fun features(l: Loaded, ex: TrainingExample) =
+        l.featurizer.prepare(ex.body, SenderInfo(ex.senderKey, ex.senderKind, ex.international, ex.firstContact))
+
+    private fun prepare(
+        l: Loaded,
+        ex: TrainingExample,
+        prep: Featurizer.Prepared = features(l, ex),
+        useStoredEmbedding: Boolean = true,
+    ): PreparedExample {
         val emb = ex.embedding?.takeIf { useStoredEmbedding && it.size == LinearHead.EMBED_DIM }
             ?: l.encoder?.let { runCatching { it.embed(prep.ids) }.getOrNull() }
         return PreparedExample(
             key = ex.messageId,
-            label = if (ex.label == UserLabel.SPAM) 1 else 0,
+            label = ex.trainingLabel(),
             createdAt = ex.createdAt,
             embedding = emb,
             meta = prep.meta,
@@ -461,3 +492,6 @@ class ModelSpamEngine(
         val JSON = Json { ignoreUnknownKeys = true }
     }
 }
+
+/** A mark's label for training and the memory: 1 = spam, 0 = ham. */
+private fun TrainingExample.trainingLabel() = if (label == UserLabel.SPAM) 1 else 0
